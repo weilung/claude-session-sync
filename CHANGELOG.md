@@ -43,6 +43,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Documented that `union` writes a **new** file and never overwrites the two original
   diverged files — so the fork keeps being reported afterwards (by design, not a failure),
   and re-running `union` only produces another duplicate merge file.
+- Documented three things about `--ignore` that were easy to get wrong: it exists only on
+  `bootstrap` (there is no per-session suppression on `sync`, and `pull`/`push` are for
+  *other* groups' hubs); it matches the **full** session id while the display truncates to
+  eight characters, so pasting the short form silently does nothing; and pointing it at a
+  conversation that is still in progress makes every later `sync` report
+  `conflict-delete-vs-update` until that conversation ends (safe, but persistent).
+- Documented that same-machine multi-account sharing must use a **junction** — symlinks,
+  cloud-synced folders and unrecognised reparse points are refused by design — and that it
+  does not matter which account runs the sync.
 
 ## [0.1.0] — 2026-07-05
 
