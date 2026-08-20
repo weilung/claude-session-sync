@@ -80,7 +80,7 @@ class TestTombstone(unittest.TestCase):
 
     def test_session_and_memory_tombstones(self):
         tb.write_session_tombstone(self.proj, "sid-1", base_hash="h1")
-        tb.write_memory_tombstone(self.proj, "secret.md", base_hash="h2")
+        tb.write_memory_tombstone(self.proj, "secret.md", base_hash="h2", allow_no_identity=True)
         ts = tb.read_tombstones(self.proj)
         self.assertEqual(len(ts), 2)
         self.assertEqual(tb.find_session_tombstone(self.proj, "sid-1").base_hash, "h1")
@@ -151,7 +151,7 @@ class TestTombstone(unittest.TestCase):
 
     def test_memory_tombstone_roundtrip_valid(self):
         # 正常寫入（target round-trip 回檔名）→ 有效、不進 corrupt（fail-closed 不誤殺正常 tombstone）。
-        tb.write_memory_tombstone(self.proj, "secret.md", base_hash="h")
+        tb.write_memory_tombstone(self.proj, "secret.md", base_hash="h", allow_no_identity=True)
         self.assertEqual(tb.find_memory_tombstone(self.proj, "secret.md").base_hash, "h")
         self.assertEqual(tb.corrupt_tombstone_targets(self.proj), set())
 
@@ -175,9 +175,58 @@ class TestTombstone(unittest.TestCase):
         self.assertEqual(tb.corrupt_tombstone_targets(self.proj), set())
 
     def test_memory_tombstone_default_identity_none(self):
-        # 不帶 identity（legacy/Block 1 寫法）→ identity=None（仍是合法檔名鍵 tombstone，只是不參與 identity 配對）。
-        tb.write_memory_tombstone(self.proj, "slug-a.md", base_hash="h")
+        # 不帶 identity（legacy/對側舊版寫法）→ identity=None。**讀端仍須看得懂**（否則舊墓碑變 corrupt ⇒ 更糟）；
+        # 但 2026-08-19 起寫端要開 `allow_no_identity` 才給寫（產品程式碼一律不開，見 write_memory_tombstone 契約）。
+        tb.write_memory_tombstone(self.proj, "slug-a.md", base_hash="h", allow_no_identity=True)
         self.assertIsNone(tb.find_memory_tombstone(self.proj, "slug-a.md").identity)
+
+    def test_write_memory_tombstone_refuses_none_identity(self):
+        # 2026-08-19 契約：`identity: null` 的 memory tombstone 會凍結整個專案的 memory 同步、且 hub 墓碑永久
+        # 無出口 → 寫端結構性拒絕（擋住第三個寫入點重蹈覆轍）。產品程式碼一律不帶 allow_no_identity。
+        # 判準是**消費端那把尺**（`pathsafe.is_identity_slug`）：`""`／`123`／`"bad slug"` 讀回來一樣是
+        # 「身分不可判」，與 identity=None 等價地凍結整個專案 → 全都要擋（codex memid-r1 critical）。
+        for bad in (None, "", "bad slug", 123, "trailing ", "a\n", "-leading"):
+            with self.subTest(identity=bad), self.assertRaises(ValueError):
+                tb.write_memory_tombstone(self.proj, "slug-a.md", base_hash="h", identity=bad)
+        self.assertFalse(tb.memory_tombstone_path(self.proj, "slug-a.md").exists())  # 半個檔都沒留
+        tb.write_memory_tombstone(self.proj, "slug-a.md", base_hash="h", identity="slug-a")  # 有身分 → 正常
+        self.assertEqual(tb.find_memory_tombstone(self.proj, "slug-a.md").identity, "slug-a")
+
+    def test_patch_identity_rejects_non_slug(self):
+        # 補一個非 slug 的身分等於沒修（消費端照樣判不可判、專案照樣凍結）→ 同一把尺（codex memid-r1 critical）。
+        tb.write_memory_tombstone(self.proj, "slug-a.md", base_hash="h",
+                                  identity=None, allow_no_identity=True)
+        for bad in (None, "", "bad slug", 123):
+            with self.subTest(identity=bad), self.assertRaises(ValueError):
+                tb.patch_memory_tombstone_identity(self.proj, "slug-a.md", bad)
+        self.assertIsNone(tb.find_memory_tombstone(self.proj, "slug-a.md").identity)   # 仍是原樣
+        tb.patch_memory_tombstone_identity(self.proj, "slug-a.md", "good-slug")
+        self.assertEqual(tb.find_memory_tombstone(self.proj, "slug-a.md").identity, "good-slug")
+
+    def test_patch_refuses_when_unknown_number_cannot_round_trip(self):
+        # 「只改 identity」必須連**未知欄位的值**都守住。`json.loads` 預設把數字讀成 IEEE754 float，
+        # 精度超出者 round-trip 會**悄悄改值** → 保證不了就不修（fail-closed，codex memid-r4 critical）。
+        path = tb.memory_tombstone_path(self.proj, "a.md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw = ('{"schema_version": 1, "kind": "memory", "target": "a.md", "base_hash": "h", '
+               '"machine": "m", "time": "t", "identity": null, '
+               '"future_precision": 0.123456789012345678901234567890123456789}')
+        path.write_text(raw, encoding="utf-8")
+        with self.assertRaises(ValueError):
+            tb.patch_memory_tombstone_identity(self.proj, "a.md", "good-slug")
+        self.assertEqual(path.read_text(encoding="utf-8"), raw)      # 逐字未動
+        # 對照：一般欄位（含大整數）照樣修得動，不過度阻擋。
+        path.write_text(raw.replace("0.123456789012345678901234567890123456789",
+                                    "123456789012345678901234567890"), encoding="utf-8")
+        tb.patch_memory_tombstone_identity(self.proj, "a.md", "good-slug")
+        after = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(after["identity"], "good-slug")
+        self.assertEqual(after["future_precision"], 123456789012345678901234567890)
+
+    def test_session_tombstone_unaffected_by_identity_guard(self):
+        # session tombstone 無 frontmatter 身分（identity 恆 None）→ 不受該守衛影響（漂移守衛）。
+        tb.write_session_tombstone(self.proj, "sid-9", base_hash="h")
+        self.assertIsNone(tb.find_session_tombstone(self.proj, "sid-9").identity)
 
     def test_identity_non_string_parsed_as_none(self):
         # 缺欄位 / 非字串 / 空白 identity → None（與 MemoryDoc.name 對稱；不讓型別錯的值意外 == 某 doc.name）。

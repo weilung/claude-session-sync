@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `doctor --fix-memory-identity` repairs a memory tombstone that has no identity — the
+  situation that stops a whole project's memory from syncing. Plain `doctor` now names the
+  condition instead of leaving you to infer it from a wall of `blocked-tombstone-no-identity`.
+  The identity is **proven, never guessed**: it is read back from the hub's archived copy of
+  the deleted note, and only when that copy still parses to a valid `name:` *and* its content
+  hash matches the hash the tombstone recorded. Anything less is left alone and reported. Only
+  the identity field changes; every other field — including ones this version does not know
+  about — keeps its value, so the machine and time of the original deletion survive intact.
+  Preview by default, `--yes` to apply, `--project` to narrow it down.
 - `--map` now **asserts** a folder binding: `bootstrap --map` / `doctor --rebuild-state --map`
   bind a project folder by name even when its sessions record several different `cwd`
   values (previously refused as an ambiguous multi-`cwd` folder). Auto re-binding revokes
@@ -16,6 +25,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine restores with `bootstrap --map` followed by `sync --apply`.
 
 ### Fixed
+- **A note could be handed the identity of a different note, which then held that other note
+  back.** A note's identity is its frontmatter `name:`. Three ways of writing a header made the
+  parser report a name the note does not have. A comment after a typed value: `name: 123 # note`
+  was read as the identity `123`, which collides with a note genuinely named `"123"`. A quoted
+  value whose closing quote is escaped, such as a Windows path `description: "C:\"` — YAML reads
+  that as a string that runs on into the following lines, so a `name:` on the next line is not a
+  top-level field at all, yet the parser reported it as one. And a comment introduced by a
+  non-ASCII space, such as the full-width space a Chinese IME produces: YAML only starts a comment
+  after a space or a tab, so the rest of the line is part of the name, not a comment. In each case
+  two different notes could end up sharing one identity, and one of them would then look like the
+  other returning under a new filename and be suppressed. All three now agree with a real YAML
+  parser, or decline to read an identity at all.
+- **Frontmatter containing NEL, LINE SEPARATOR or PARAGRAPH SEPARATOR is now reported as having no
+  readable identity.** YAML 1.1 counts those three characters as line breaks; YAML 1.2 does not.
+  The same file therefore has two legitimate readings that disagree about which fields are
+  top-level: under one of them a `name:` following such a character is a real field, under the
+  other it is part of the preceding value or comment. Either choice invents an identity under the
+  other reading, so no choice is made — the note is reported as undecidable and its deletion is
+  not propagated until the character is removed.
+- **Deleting a memory note whose `name:` cannot be read no longer freezes that project's
+  memory sync.** Propagating a local deletion writes a hub tombstone stamped with the
+  deleted note's frontmatter `name`. When that name was missing or was not a slug, the
+  tombstone was written without an identity — and a memory tombstone with no identity makes
+  every other note in the same project undecidable, so all of them stop syncing (paired
+  files included, not just new ones). Hub tombstones are permanent, so there was no way
+  back. Such a deletion is now reported as `blocked-tombstone-no-identity` and no tombstone
+  is written: the hub copy stays, the local file stays deleted, nothing is resurrected, and
+  the way out is to give the note a valid `name:`. `bootstrap --ignore` is handled the same
+  way — it now reports which notes it could not ignore instead of writing an identity-less
+  tombstone. Deletions of notes that do have a readable name are unaffected.
 - **A conversation that was backed up mid-turn and then continued is now fast-forwarded
   instead of being reported as a fork forever.** When a session file is captured after the
   assistant has replied but before the next prompt is submitted, its last `last-prompt`

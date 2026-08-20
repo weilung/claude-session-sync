@@ -621,6 +621,139 @@ class TestPlanMemoryPair(unittest.TestCase):
             has_local_baseline=True, known=set(), local_known={"gone.md"}, tombs=tombs))
         self.assertEqual(a["gone.md"], "local-deleted")
 
+    # ── 寫入端身分閘（2026-08-19）：身分不可判的刪除 → 不寫墓碑 ────────────────────
+
+    def test_local_deleted_blocked_when_deleted_doc_has_no_name(self):
+        # 核心：hub 現存檔（＝要被寫成 tombstone 的那則）frontmatter 無 `name:` → 身分不可判。
+        # 照舊契約會寫出 `identity: null` 墓碑 → `memory_identity_undecidable` 翻真 → **整個專案**凍結，
+        # 且 hub 墓碑永久無出口 → 改 fail-closed 不寫（hub 檔留著、local 保持已刪 ⇒ 不復活）。
+        self._write(self.hd, "gone.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")
+        a = self._actions(memory.plan_memory_pair(
+            self.ld, self.hd, coverage_initialized=True, has_baseline=True,
+            has_local_baseline=True, known=set(), local_known={"gone.md"}))
+        self.assertEqual(a["gone.md"], "blocked-tombstone-no-identity")
+
+    def test_local_deleted_blocked_when_name_not_slug(self):
+        # `name:` 是整句英文（真實資料實例：AI-Guided 的 3 則）→ `_is_slug` 失敗 → 身分不可判 → 同樣不寫。
+        self._write(self.hd, "gone.md", _text(slug="Distinguish handoff from worker spawn"))
+        a = self._actions(memory.plan_memory_pair(
+            self.ld, self.hd, coverage_initialized=True, has_baseline=True,
+            has_local_baseline=True, known=set(), local_known={"gone.md"}))
+        self.assertEqual(a["gone.md"], "blocked-tombstone-no-identity")
+
+    def test_local_deleted_blocked_when_hub_doc_damaged(self):
+        # hub 檔 0-byte（damaged）→ 身分讀不出 → 不寫（連 base_hash 都是 None 的墓碑更不該落地）。
+        self._write(self.hd, "gone.md", "")
+        a = self._actions(memory.plan_memory_pair(
+            self.ld, self.hd, coverage_initialized=True, has_baseline=True,
+            has_local_baseline=True, known=set(), local_known={"gone.md"}))
+        self.assertEqual(a["gone.md"], "blocked-tombstone-no-identity")
+
+    def test_local_deleted_still_allowed_when_identity_decidable(self):
+        # 對照（不過度阻擋）：身分可判（含非 fm_ok 但 `_scan_identity` 掃得出頂層 name 的檔）→ 照常 local-deleted。
+        self._write(self.hd, "gone.md", _text(slug="gone", extra="modified: 2026-08-09T01:23:15.897Z"))
+        a = self._actions(memory.plan_memory_pair(
+            self.ld, self.hd, coverage_initialized=True, has_baseline=True,
+            has_local_baseline=True, known=set(), local_known={"gone.md"}))
+        self.assertEqual(a["gone.md"], "local-deleted")
+
+    def test_write_side_gate_does_not_freeze_the_rest_of_project(self):
+        # 修法的**收益**：不可判的那則落 blocked，同專案其他 memory 照常運作（舊行為會因毒墓碑全數 blocked）。
+        self._write(self.hd, "gone.md", "---\ndescription: d\n---\nbody\n")   # 不可判、待刪
+        self._write(self.ld, "fresh.md", _text(slug="fresh"))                 # 新 local memory
+        self._write(self.ld, "same.md", _text(slug="same", body="x"))
+        self._write(self.hd, "same.md", _text(slug="same", body="x"))
+        a = self._actions(memory.plan_memory_pair(
+            self.ld, self.hd, coverage_initialized=True, has_baseline=True,
+            has_local_baseline=True, known=set(), local_known={"gone.md", "same.md"}))
+        self.assertEqual(a, {"gone.md": "blocked-tombstone-no-identity",
+                             "fresh.md": "copy-to-hub", "same.md": "identical"})
+
+    def test_hidden_top_level_name_via_yaml_line_breaks(self):
+        # `_scan_identity` 敢放寬型別判定的唯一依據是「頂層 name 唯一」，而那靠重複頂層鍵偵測。YAML 1.1 的
+        # CR/NEL/LS/PS 也是換行 → 只切 `\n` 的話第二個頂層 name 會隱形在前一個值裡（codex memid-r1 critical）。
+        for sep in ("\r", "\u0085", "\u2028", "\u2029"):
+            with self.subTest(sep=repr(sep)):
+                raw = f"---\nname: visible\ndescription: x{sep}name: hidden\n---\nbody\n".encode()
+                self.assertIsNone(memory.load_memory_bytes(raw).name)
+        # 對照：CRLF 是正常行尾，不可誤殺。
+        raw = b"---\r\nname: visible\r\ndescription: d\r\n---\r\nbody\r\n"
+        self.assertEqual(memory.load_memory_bytes(raw).name, "visible")
+
+    def test_top_level_name_must_be_a_real_string(self):
+        # `name: 123`（YAML int）與 `name: "123"`（str）是兩份不同文件；折成同一身分會讓其中一則被當成另一則的
+        # 換檔名復活而抑制 → 頂層 name 的值必須是真字串（codex memid-r1 critical）。
+        for val in ("123", "true", "false", "null", "~", "2026-08-19", "0755", "1e3", ".inf"):
+            with self.subTest(val=val):
+                raw = f"---\nname: {val}\nmodified: 2026-08-19T01:02:03.000Z\n---\nb\n".encode()
+                self.assertIsNone(memory.load_memory_bytes(raw).name)
+        # 加了引號就是字串，照常可判（不過度阻擋）。
+        raw = b'---\nname: "123"\nmodified: 2026-08-19T01:02:03.000Z\n---\nb\n'
+        self.assertEqual(memory.load_memory_bytes(raw).name, "123")
+        # 一般 slug 不受影響。
+        raw = b"---\nname: real-slug\nmodified: 2026-08-19T01:02:03.000Z\n---\nb\n"
+        self.assertEqual(memory.load_memory_bytes(raw).name, "real-slug")
+
+    def test_unicode_whitespace_neither_forges_identity_nor_collides_hash(self):
+        # YAML 的空白只有 space/tab；Python 無參 `.strip()` 還會吃 NBSP／全形空白／VT/FF/FS。
+        # 拿它剝 key/value ⇒ ① `<NBSP>name: x` 憑空生出頂層 name（真 YAML 的鍵是 "\u00a0name"）；
+        # ② `name: v<NBSP>` 與 `name: v` 壓成同一 content_hash（cardinal 違反）（codex memid-r3 critical）。
+        clean = b"---\nname: fact-slug\ndescription: d\n---\nbody\n"
+        clean_hash = memory.content_hash(memory.load_memory_bytes(clean))
+        self.assertEqual(memory.load_memory_bytes(clean).name, "fact-slug")
+        for ws in ("\u00a0", "\u3000", "\u2003", "\u200b", "\ufeff", "\x0b", "\x0c", "\x1c"):
+            with self.subTest(ws=repr(ws)):
+                # ① 不可憑空造出身分
+                forged = f"---\n{ws}name: fact-slug\nmodified: 2026-08-19T01:02:03Z\n---\nb\n".encode()
+                self.assertIsNone(memory.load_memory_bytes(forged).name)
+                # ② 不可與乾淨版同 hash
+                dirty = f"---\nname: fact-slug{ws}\ndescription: d\n---\nbody\n".encode()
+                self.assertNotEqual(memory.content_hash(memory.load_memory_bytes(dirty)), clean_hash)
+        # 不過度阻擋：`name : v`（冒號前有 ASCII 空白）在 YAML 是合法的頂層 name。
+        self.assertEqual(
+            memory.load_memory_bytes(b"---\nname : fact-slug\ndescription: d\n---\nb\n").name,
+            "fact-slug")
+
+    def test_yaml_timestamp_with_multiple_separators_is_not_a_string(self):
+        # YAML 1.1 的時間戳允許日期與時間之間有**一段以上**的空白/tab（官方 regex 是 `[ \t]+`）。
+        # 只收一個字元的話，`modified: 2026-08-09  01:23:15Z` 不被判成時間戳 → 與 quoted 版壓成同一個
+        # content_hash → 一次語意更新會被當成沒變（cardinal 違反，codex memid-r4 critical）。
+        for sep in ("  ", "\t", " \t ", " "):
+            with self.subTest(sep=repr(sep)):
+                val = f"2026-08-09{sep}01:23:15Z"
+                bare = f"---\nname: fact\nmodified: {val}\n---\nbody\n".encode()
+                quoted = f'---\nname: fact\nmodified: "{val}"\n---\nbody\n'.encode()
+                self.assertTrue(memory._is_yaml_nonstring(val))
+                self.assertNotEqual(memory.content_hash(memory.load_memory_bytes(bare)),
+                                    memory.content_hash(memory.load_memory_bytes(quoted)))
+
+    def test_yaml_comments_do_not_make_identity_undecidable(self):
+        # YAML 註解是呈現層、對 mapping 沒有影響。把它當成結構錯誤會讓一份正常 memory 刪不掉、
+        # `bootstrap --ignore` 忽略不掉、doctor 也修不了（codex memid-r4 critical，過度阻擋）。
+        for label, text in [
+            ("開頭獨立註解", "---\n# c\nname: fact\ndescription: stable\n---\nb\n"),
+            ("中間獨立註解", "---\nname: fact\n# c\ndescription: stable\n---\nb\n"),
+            ("縮排獨立註解", "---\nname: fact\nmetadata:\n  # c\n  type: project\n---\nb\n"),
+            ("name 行尾註解", "---\nname: fact # why\ndescription: stable\n---\nb\n"),
+            ("別鍵行尾註解", "---\nname: fact\ndescription: stable # why\n---\nb\n"),
+        ]:
+            with self.subTest(label=label):
+                self.assertEqual(memory.load_memory_bytes(text.encode()).name, "fact")
+        # 但 quoted 值裡的 `#` 是內容、不是註解 → 不可誤剝（剝了會把非 slug 洗成 slug）。
+        self.assertIsNone(
+            memory.load_memory_bytes(b'---\nname: "fact # why"\ndescription: d\n---\nb\n').name)
+        # 值整個就是註解（YAML 語意是 null）→ 維持 fail-closed，不臆測。
+        self.assertIsNone(
+            memory.load_memory_bytes(b"---\nname: fact\ndesc: # c\n---\nb\n").name)
+
+    def test_comment_only_identity_still_reaches_local_deleted(self):
+        # 端到端：一份只是寫了註解的 memory，刪除要傳得出去（I6 不過度阻擋）。
+        self._write(self.hd, "gone.md", "---\n# note\nname: gone\ndescription: d\n---\nb\n")
+        a = self._actions(memory.plan_memory_pair(
+            self.ld, self.hd, coverage_initialized=True, has_baseline=True,
+            has_local_baseline=True, known=set(), local_known={"gone.md"}))
+        self.assertEqual(a["gone.md"], "local-deleted")
+
     def test_corrupt_memory_tombstone_blocks_unrelated_copy(self):
         # codex P1d-r1 medium：corrupt memory tombstone（identity 讀不出）→ 無法排除別的 would-copy 檔是其換檔名
         # 復活 → 該專案 would-copy 一律 blocked-tombstone-no-identity（不只擋 corrupt 自己的檔名）。

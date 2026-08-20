@@ -5,7 +5,7 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from claude_session_sync import atomicio, doctor, state as state_mod, tombstone
+from claude_session_sync import atomicio, doctor, memory, state as state_mod, tombstone
 from tests import _caps, fixtures as fx
 
 
@@ -288,6 +288,203 @@ class TestDoctor(unittest.TestCase):
         rep = doctor.diagnose(self.local, self.hub, self.state_path)
         self.assertIn("損壞", rep.text())
         self.assertGreater(rep.problems, 0)
+
+    # ── --fix-memory-identity（身分缺漏的 memory tombstone）────────────────────
+    #
+    # 本機真實資料現在是 0 個這種墓碑（上個 session 手修過唯一一則），所以這一整組**只能造測試資料驗**——
+    # 它是防禦性的、也是給 B 機（還沒更新到含寫入端身分閘的版本）用的。
+
+    def _mem(self, slug="fact", body="hello", desc="d"):
+        return "\n".join(["---", f"name: {slug}", f"description: {desc}",
+                          "metadata:", "  type: project", "---", body, ""])
+
+    def _wmem(self, proj, name, text):
+        d = proj / "memory"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / name).write_text(text, encoding="utf-8")
+        return d / name
+
+    def _poison(self, proj, name, text, *, identity=None, base_hash="use-real"):
+        """造一個 identity 不可判的 memory tombstone（＝舊版本／對側舊機器會寫出來的那種）。"""
+        src = self._wmem(proj, name, text)
+        if base_hash == "use-real":
+            base_hash = memory.content_hash(memory.load_memory(src))
+        tombstone.write_memory_tombstone(proj, name, base_hash=base_hash, machine="B-machine",
+                                         when="2026-01-01T00:00:00Z", identity=identity,
+                                         allow_no_identity=True)
+        return src
+
+    def test_fix_memory_identity_fills_from_hub_original(self):
+        # 核心：hub 原檔讀得出 name 且 content_hash == 墓碑 base_hash → 補上身分。
+        # 原檔刻意用「解析器修好之前會失敗」的形狀（`modified:` 未加引號的 ISO 時間戳 → 型別折疊）。
+        self._poison(self.hA, "a.md", "\n".join([
+            "---", "name: real-slug", "description: d",
+            "modified: 2026-08-09T01:23:15.897Z", "---", "body", ""]))
+        prev = tombstone.find_memory_tombstone(self.hA, "a.md")
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=False)
+        self.assertEqual([(e.target, e.fixable, e.identity) for e in rep.entries],
+                         [("a.md", True, "real-slug")])
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hA, "a.md").identity)   # 預覽不落地
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, ["projA:a.md"])
+        self.assertEqual(rep.errors, [])
+        now = tombstone.find_memory_tombstone(self.hA, "a.md")
+        self.assertEqual(now.identity, "real-slug")
+        self.assertEqual((now.machine, now.time, now.base_hash, now.target),
+                         (prev.machine, prev.time, prev.base_hash, prev.target))
+
+    def test_fix_memory_identity_preserves_every_other_json_key(self):
+        # 「只改 identity」要拿**原始 JSON 的每一個鍵**來釘，不能只比 dataclass 欄位——後者看不到本程式不認識
+        # 的欄位，也看不到有沒有整份被重寫（codex memid-r1 critical：原測試宣稱逐字保留卻只比 dataclass，
+        # 通過的理由是錯的）。同時釘住「保證在值層級、不在位元組層級」這條已更正的契約。
+        src = self._wmem(self.hA, "a.md", self._mem("real-slug"))
+        base = memory.content_hash(memory.load_memory(src))
+        path = tombstone.memory_tombstone_path(self.hA, "a.md")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        raw_before = ('{"schema_version": 1, "kind": "memory", "target": "a.md", '
+                      f'"base_hash": "{base}", "machine": "B-machine", '
+                      '"time": "2026-01-01T00:00:00Z", "identity": null, '
+                      '"future_field": "keep-me", "future_number": 7}')
+        path.write_text(raw_before, encoding="utf-8")
+
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, ["projA:a.md"])
+
+        before, after = json.loads(raw_before), json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(after.pop("identity"), "real-slug")
+        self.assertIsNone(before.pop("identity"))
+        self.assertEqual(before, after)          # 其餘每一個鍵（含未知欄位）值不變、也沒有新增鍵
+        self.assertEqual(after["future_field"], "keep-me")
+        self.assertEqual(after["future_number"], 7)
+
+    def test_fix_memory_identity_unfreezes_project(self):
+        # 修法的**收益**：補上身分後該專案的 memory 不再全數 blocked。
+        self._poison(self.hA, "a.md", self._mem("real-slug"))
+        self._wmem(self.lA, "other.md", self._mem("other"))
+        tombstone.write_coverage(self.hA)
+
+        def actions():
+            return {m.name: m.action for m in memory.plan_memory_pair(
+                self.lA, self.hA, coverage_initialized=True, has_baseline=True, has_local_baseline=True,
+                known=set(), local_known=set(),
+                tombs=tombstone.read_tombstones(self.hA),
+                corrupt=tombstone.corrupt_tombstone_targets(self.hA))}
+
+        self.assertEqual(actions()["other.md"], "blocked-tombstone-no-identity")   # 凍結中
+        doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(actions()["other.md"], "copy-to-hub")                     # 解凍
+
+    def test_fix_memory_identity_refuses_when_content_changed(self):
+        # 查證條件②：碟上原檔與墓碑 base_hash 不符 → 不修（可能是 delete-vs-update，身分不可信）。
+        self._poison(self.hA, "a.md", self._mem("real-slug"), base_hash="0" * 64)
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, [])
+        self.assertFalse(rep.entries[0].fixable)
+        self.assertIn("base_hash 不符", rep.entries[0].reason)
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hA, "a.md").identity)
+
+    def test_fix_memory_identity_refuses_when_original_gone(self):
+        # 查證條件①之一：hub 原檔不在 → 無從查證 → 不猜。
+        self._poison(self.hA, "a.md", self._mem("real-slug"))
+        (self.hA / "memory" / "a.md").unlink()
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, [])
+        self.assertIn("hub 原檔已不在", rep.entries[0].reason)
+
+    def test_fix_memory_identity_refuses_when_name_still_unreadable(self):
+        # 查證條件①之二：原檔仍讀不出合法 name（整句英文 name，非 slug）→ 不猜。
+        self._poison(self.hA, "a.md", self._mem("Not A Slug At All"))
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, [])
+        self.assertIn("不猜", rep.entries[0].reason)
+
+    def test_fix_memory_identity_repairs_non_slug_identity(self):
+        # identity 非空但**非 slug**（如尾隨空白）→ 消費端一樣判不可判 → 也在修復範圍。
+        self._poison(self.hA, "a.md", self._mem("real-slug"), identity="real-slug ")
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, ["projA:a.md"])
+        self.assertEqual(tombstone.find_memory_tombstone(self.hA, "a.md").identity, "real-slug")
+
+    def test_fix_memory_identity_leaves_decidable_alone(self):
+        # 已經有合法 slug 身分的墓碑不在候選內（不動已正確的紀錄）。
+        self._wmem(self.hA, "a.md", self._mem("real-slug"))
+        tombstone.write_memory_tombstone(self.hA, "a.md", base_hash="h", identity="real-slug")
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual((rep.entries, rep.fixed), ([], []))
+
+    def test_fix_memory_identity_does_not_touch_corrupt_tombstones(self):
+        # corrupt（JSON 壞／target 不符）不是本動作的職權：內容不可信，不能拿來當修復基礎 → 只診斷、不碰。
+        td = tombstone.tombstones_dir(self.hA)
+        td.mkdir(parents=True, exist_ok=True)
+        raw = '{"kind":"memory","target":"WRONG.md"}'
+        (td / "memory-bad.md.deleted.json").write_text(raw, encoding="utf-8")
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual((rep.entries, rep.fixed), ([], []))
+        self.assertTrue(any("損壞" in ln for ln in rep.lines), rep.lines)
+        self.assertEqual((td / "memory-bad.md.deleted.json").read_text(encoding="utf-8"), raw)  # 逐字未動
+
+    def test_fix_memory_identity_project_filter(self):
+        hB = self.hub / "projB"
+        hB.mkdir()
+        self._poison(self.hA, "a.md", self._mem("slug-a"))
+        self._poison(hB, "b.md", self._mem("slug-b"))
+        rep = doctor.fix_memory_tombstone_identity(self.hub, project="projB", apply=True)
+        self.assertEqual(rep.fixed, ["projB:b.md"])
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hA, "a.md").identity)
+
+    def test_fix_memory_identity_takes_project_memory_lock(self):
+        # 與 sync 的 memory apply 互斥：落地時須持 `<hub>/<pk>/.tombstones/memory` 鎖。
+        self._poison(self.hA, "a.md", self._mem("real-slug"))
+        held = atomicio.FileLock(tombstone.tombstones_dir(self.hA) / "memory").acquire_blocking(timeout_s=5)
+        try:
+            rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True, lock_timeout_s=0.2)
+        finally:
+            held.release()
+        self.assertEqual(rep.fixed, [])
+        self.assertEqual(rep.errors, ["projA:a.md"])
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hA, "a.md").identity)
+
+    def test_fix_memory_identity_revalidates_under_lock(self):
+        # 鎖內復驗：list→write 之間墓碑已被別人修好 → 取消、不重寫（比照 break_locks 的 token 復驗）。
+        self._poison(self.hA, "a.md", self._mem("real-slug"))
+        real = atomicio.FileLock.acquire_blocking
+        hA = self.hA
+
+        def steal(lock_self, **kw):
+            got = real(lock_self, **kw)
+            tombstone.patch_memory_tombstone_identity(hA, "a.md", "someone-else")
+            return got
+
+        with mock.patch.object(atomicio.FileLock, "acquire_blocking", steal):
+            rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, [])
+        self.assertEqual(tombstone.find_memory_tombstone(self.hA, "a.md").identity, "someone-else")
+
+    def test_diagnose_surfaces_undecidable_memory_tombstone(self):
+        # 病灶必須在 diagnose 就看得到（否則使用者只看到一堆 blocked-tombstone-no-identity 卻不知病灶在哪）。
+        self._w(self.hA / "s1.jsonl", fx.linear())
+        tombstone.write_coverage(self.hA)
+        self._poison(self.hA, "a.md", self._mem("real-slug"))
+        r = doctor.diagnose(self.local, self.hub, self.state_path)
+        self.assertIn("身分不可判", r.text())
+        self.assertIn("--fix-memory-identity", r.text())
+        self.assertGreaterEqual(r.problems, 1)
+
+    def test_diagnose_surfaces_corrupt_memory_tombstone(self):
+        # corrupt 的 memory 墓碑凍結效果與「身分不可判」完全相同，但不在 `_undecidable_memory_tombstones`
+        # 裡（那只看有效墓碑）→ 少了這道，專案停擺而 diagnose 回報 0 problems（codex memid-r3 medium）。
+        self._w(self.hA / "s1.jsonl", fx.linear())
+        tombstone.write_coverage(self.hA)
+        td = tombstone.tombstones_dir(self.hA)
+        (td / "memory-old.md.deleted.json").write_text(
+            '{"kind":"memory","target":"WRONG.md"}', encoding="utf-8")
+        r = doctor.diagnose(self.local, self.hub, self.state_path)
+        self.assertIn("損壞", r.text())
+        self.assertIn("memory 同步已凍結", r.text())
+        self.assertGreaterEqual(r.problems, 1)
+        # 不自動修（內容不可信，不能當修復基礎）。
+        rep = doctor.fix_memory_tombstone_identity(self.hub, apply=True)
+        self.assertEqual(rep.fixed, [])
 
     def test_diagnose_does_not_probe_fs(self):
         # codex r-doctor-1：diagnose 真正唯讀 → 不得呼叫會寫探測檔的 assess_fs。

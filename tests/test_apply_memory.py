@@ -269,7 +269,8 @@ class TestApplyMemory(_MemApplyHarness, unittest.TestCase):
         # identity=None 的 memory tombstone → would-copy 一律 blocked-tombstone-no-identity（不復活）→ reported。
         self._wm(self.lA, "new.md", _mem("dup"))
         tombstone.write_coverage(self.hA)
-        tombstone.write_memory_tombstone(self.hA, "old.md", base_hash="0" * 64, identity=None)
+        tombstone.write_memory_tombstone(self.hA, "old.md", base_hash="0" * 64, identity=None,
+                                         allow_no_identity=True)   # 造「舊版/對側留下的毒墓碑」情境
         report = self._apply(scan.build_plan(self.local, self.hub,
                                              state_mod.load_or_none(self.state), identity_fn=_name_match))
         o = self._r(report, "new.md")
@@ -433,17 +434,46 @@ class TestApplyMemory(_MemApplyHarness, unittest.TestCase):
         self.assertEqual(mp.action, "copy-to-hub")
         self.assertEqual(mp.src_hash, memory.content_hash(memory.load_memory(self._mfile(self.lA, "new.md"))))
 
-    def test_local_deleted_undecidable_poisons_sibling_copy(self):
-        # #2（核心）：local-deleted 的 hub doc 無 frontmatter name → 寫 identity=None tombstone → 毒化全專案 copy。
-        # 同批 sibling copy（z.md）須在 tombstone 寫入後**重分類**被擋（不用過期 auth 復活）。
-        self._wm(self.hA, "a.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")  # fm_ok 但無 name
-        self._wm(self.lA, "z.md", _mem("z"))                  # 新 local memory（plan：copy-to-hub）
-        st = self._save(known_mem={"a.md"}, local_mem={"a.md"})
-        report = self._apply(self._plan(state=st), state=st)
+    def test_local_deleted_tombstone_reclassifies_sibling_copy(self):
+        # #2（核心）：local-deleted 寫的 tombstone 會改變**別檔**的分類基準 → 同批 sibling copy 須在 tombstone
+        # 寫入後**重分類**被擋（不可沿用過期 auth 而復活）。
+        # ⚠ 2026-08-19 改寫：原本用「identity=None 毒墓碑」當觸發源，但寫入端身分閘上線後那條路已不可能
+        # （身分不可判 → blocked，根本不寫墓碑）。改用**可判**墓碑的另一條同效路徑：tomb_identities 一旦非空，
+        # 身分讀不出的現存檔即落 blocked-tombstone-no-identity（`_identity_resurrection` 檔案端不可判閘）。
+        self._wm(self.hA, "a.md", _mem("a"))                  # 身分可判 → local-deleted 會寫 identity="a"
+        self._wm(self.hA, "z.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")  # 無 name；plan：copy-to-local
+        st = self._save(known_mem={"a.md"}, local_mem={"a.md"})   # a.md 曾在 local、現已刪；z.md 不在 local 基線
+        plan = self._plan(state=st)
+        acts = {m.name: m.action for m in plan.projects[0].memories}
+        self.assertEqual(acts, {"a.md": "local-deleted", "z.md": "copy-to-local"})
+        report = self._apply(plan, state=st)
         self.assertEqual(self._r(report, "a.md").result, "tombstoned-local-deletion")
-        self.assertIsNone(tombstone.find_memory_tombstone(self.hA, "a.md").identity)   # identity None（毒化）
-        self.assertEqual(self._r(report, "z.md").result, "skipped-changed")            # 被毒化、未復活
-        self.assertFalse(self._mfile(self.hA, "z.md").exists())                        # z.md 未寫 hub
+        self.assertEqual(tombstone.find_memory_tombstone(self.hA, "a.md").identity, "a")  # 恆帶 identity
+        self.assertEqual(self._r(report, "z.md").result, "skipped-changed")   # 重分類擋下、未復活
+        self.assertFalse(self._mfile(self.lA, "z.md").exists())               # z.md 未寫 local
+
+    # ── 寫入端身分閘（2026-08-19）：端到端「不寫毒墓碑、專案不被凍結」──────────────
+
+    def test_undecidable_local_deletion_writes_no_tombstone(self):
+        # 核心：待刪的 hub doc 身分不可判 → 只回報、**不寫任何 memory tombstone**（hub 檔留著、local 保持已刪）。
+        self._wm(self.hA, "bad.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")
+        st = self._save(known_mem={"bad.md"}, local_mem={"bad.md"})
+        report = self._apply(self._plan(state=st), state=st)
+        o = self._r(report, "bad.md")
+        self.assertEqual((o.action, o.result), ("blocked-tombstone-no-identity", "reported"))
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hA, "bad.md"))   # 沒有墓碑
+        self.assertFalse(tombstone.memory_tombstone_path(self.hA, "bad.md").exists())
+        self.assertTrue(self._mfile(self.hA, "bad.md").exists())               # A3：hub 檔仍在
+
+    def test_undecidable_local_deletion_does_not_freeze_project(self):
+        # 修法的**收益**（舊行為的實害）：毒墓碑會讓同專案其他 memory 全數 blocked；現在其餘照常落地。
+        self._wm(self.hA, "bad.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")
+        self._wm(self.lA, "fresh.md", _mem("fresh"))
+        st = self._save(known_mem={"bad.md"}, local_mem={"bad.md"})
+        report = self._apply(self._plan(state=st), state=st)
+        self.assertEqual(self._r(report, "bad.md").result, "reported")
+        self.assertEqual(self._r(report, "fresh.md").result, "copied-to-hub")
+        self.assertTrue(self._mfile(self.hA, "fresh.md").exists())
 
     def test_reconcile_failure_flags_reconcile_failed(self):
         # #3：reconcile 失敗 → report.reconcile_failed=True（CLI 非零）。檔已寫但基線沒落地，須促使用者重跑。
@@ -489,9 +519,10 @@ class TestApplyMemory(_MemApplyHarness, unittest.TestCase):
 
     def test_partial_tombstone_write_still_blocks_sibling_copy(self):
         # gate #3：local-deleted 的 tombstone「replace 後 verify 失敗」→ 已落地但回報 error；re-auth 須由
-        # `if deletes`（非 tombstoned_names）觸發 → 看見落地的 identity=None tombstone → 毒化 sibling copy（不復活）。
-        self._wm(self.hA, "a.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")  # 無 name → identity None
-        self._wm(self.lA, "z.md", _mem("z"))                  # sibling copy-to-hub
+        # `if deletes`（非 tombstoned_names）觸發 → 看見**已落地**的 tombstone → sibling copy 重分類被擋（不復活）。
+        # （觸發源同上一則：2026-08-19 起改用可判墓碑，毒墓碑那條路已被寫入端身分閘關掉。）
+        self._wm(self.hA, "a.md", _mem("a"))
+        self._wm(self.hA, "z.md", "---\ndescription: d\nmetadata:\n  type: x\n---\nbody\n")  # 無 name；sibling copy-to-local
         st = self._save(known_mem={"a.md"}, local_mem={"a.md"})
         real = tombstone.write_memory_tombstone
 
@@ -502,8 +533,8 @@ class TestApplyMemory(_MemApplyHarness, unittest.TestCase):
         with mock.patch.object(apply_mod.tombstone, "write_memory_tombstone", write_then_raise):
             report = self._apply(self._plan(state=st), state=st)
         self.assertEqual(self._r(report, "a.md").result, "error")          # 寫入回報失敗
-        self.assertEqual(self._r(report, "z.md").result, "skipped-changed")  # 被落地 tombstone 毒化、未復活
-        self.assertFalse(self._mfile(self.hA, "z.md").exists())            # z.md 未寫到 hub
+        self.assertEqual(self._r(report, "z.md").result, "skipped-changed")  # 被落地 tombstone 重分類、未復活
+        self.assertFalse(self._mfile(self.lA, "z.md").exists())            # z.md 未寫到 local
 
     def test_fingerprint_change_mid_memory_apply_halts(self):
         self._wm(self.lA, "new.md", _mem("new"))

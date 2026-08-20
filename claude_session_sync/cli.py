@@ -189,6 +189,12 @@ def _cmd_bootstrap(args) -> int:
     print(f"\n已建基線：{len(summary['blessed_projects'])} 個專案"
           f"；session tombstone {len(summary['tombstoned'])} 條"
           f"；memory tombstone {len(summary.get('mem_tombstoned', []))} 條。")
+    # 身分不可判 → 未寫 suppress tombstone（不寫是刻意的：identity=null 會凍結整個專案的 memory 同步）。
+    # 預覽已標明過；落地端再說一次，並誠實講出後果（下次 sync 會複製過去）。
+    mib = summary.get("mem_ignore_blocked", [])
+    if mib:
+        print(f"⚠ 有 {len(mib)} 則記憶**未能忽略**（frontmatter name 不可判 → 不寫 suppress tombstone）："
+              f"{', '.join(mib)}\n  → 下次 sync 仍會複製到對側；要真的忽略請先修好其 `name:`（合法 slug）再重跑。")
     return 0
 
 
@@ -861,6 +867,18 @@ def _cmd_doctor(args) -> int:
         print(f"\n已重建 state：{path}")
         return 0
 
+    if args.fix_memory_identity:
+        rep = doctor_mod.fix_memory_tombstone_identity(
+            Path(hub), project=args.project, apply=args.yes)
+        print("fix-memory-identity（只改 memory tombstone 的 identity 一個欄位；身分由 hub 現存原檔查證、不猜）：")
+        print("\n".join(rep.lines))
+        if not args.yes and rep.fixable:
+            print(f"\n（預覽）加 --yes 補上上列 {len(rep.fixable)} 個身分"
+                  "（其餘查證不出來者一律不動，交人處理）。")
+        elif args.yes and rep.fixed:
+            print(f"\n已修 {len(rep.fixed)} 個；請重跑 sync 確認該專案 memory 已解凍。")
+        return 1 if rep.errors else 0
+
     if args.show_acked:
         return _doctor_show_acked(hub, args.project)
     if args.unack_all:
@@ -1026,8 +1044,11 @@ def main(argv: list[str] | None = None) -> int:
     sp_doc.add_argument("--unack-all", action="store_true",
                         help="取消所有 acknowledgement（需 --yes；之後重新回報）")
     sp_doc.add_argument("--show-acked", action="store_true", help="列出目前已 acknowledged 的 damaged/collision 項")
-    sp_doc.add_argument("--project", metavar="HUB_DIR", help="ack/unack/show 只限此 hub 專案夾名")
-    sp_doc.add_argument("--yes", action="store_true", help="確認落地（rebuild/break-lock/ack/unack 否則只預覽）")
+    sp_doc.add_argument("--fix-memory-identity", action="store_true",
+                        help="補上身分缺漏的 memory tombstone（那會凍結整個專案的 memory 同步）；"
+                             "身分由 hub 現存原檔查證，查不出來就不動。需 --yes 落地")
+    sp_doc.add_argument("--project", metavar="HUB_DIR", help="ack/unack/show/fix-memory-identity 只限此 hub 專案夾名")
+    sp_doc.add_argument("--yes", action="store_true", help="確認落地（rebuild/break-lock/ack/unack/fix-memory-identity 否則只預覽）")
 
     sp_nudge = sub.add_parser(
         "nudge", help="hook 助手：唯讀檢查 memory 分歧，有就印一行提示（給 SessionEnd/SessionStart hook 用）")

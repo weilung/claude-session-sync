@@ -380,7 +380,8 @@ def _apply_project_memory(
     `scan._plan_memories` 取**權威**計畫（反映鎖內磁碟現況 + 最新 state）；③ 與 plan-time action 比對（漂移 →
     skipped-changed / suppressed / 衝突 surface）；④ 執行 auto（identical / copy-to-hub / copy-to-local〔C3 O_EXCL，
     撞名 keep-both〕/ local-deleted〔寫 memory tombstone：base=正規化 content_hash、identity=刪除 doc name；**絕不
-    刪 hub**，A3〕）；⑤ 末 reconcile local_memory presence。**conflict-cross-file-identity / blocked-* / conflict-***
+    刪 hub**，A3；**身分不可判者不在此列**——`classify_memory` 已改判 blocked-tombstone-no-identity，見該處寫入端
+    身分閘〕）；⑤ 末 reconcile local_memory presence。**conflict-cross-file-identity / blocked-* / conflict-***
     皆非 MEM_AUTO → reported（不自動寫，A14）。寫出 bytes 採 read-once + 正規化 damaged 檢查（同一份 raw 既檢查
     又寫出，不寫未分類/半截內容）。"""
     autos = [m for m in pp.memories if m.action in MEM_AUTO_ACTIONS]
@@ -535,6 +536,16 @@ def _apply_project_memory(
                     # 本機刪除此 local memory（hub 仍在）→ 寫 hub memory tombstone；**絕不刪 hub**（A3）。base=正規化
                     # content_hash、identity=刪除 doc frontmatter name（皆由鎖內 hub 檔讀；hub 僅 sync 寫、鎖內穩定）。
                     hub_doc = memory.load_memory(hub_mdir / name)
+                    # 寫入端身分閘的**第二道**（權威閘在 `memory.classify_memory`，身分不可判時已改判
+                    # blocked-tombstone-no-identity → 根本不會進 autos）。這裡擋的是鎖內 TOCTOU：auth 重算之後、
+                    # 本行讀檔之前 hub 檔被改成身分不可判。`identity: null` 的墓碑會凍結整個專案的 memory 同步且
+                    # 永久無出口 → 寧可不寫（hub 檔留著、local 保持已刪 ⇒ 不復活），下輪重分類會落 blocked 回報。
+                    if hub_doc.name is None:
+                        report.outcomes.append(ApplyOutcome(
+                            name, mp.action, "skipped-changed",
+                            "鎖內 hub memory 身分已不可判（name 讀不出）→ 不當作刪除、不寫 identity=null 的 tombstone",
+                            kind="memory"))
+                        continue
                     tombstone.write_memory_tombstone(
                         hub_dir, name, base_hash=memory.content_hash(hub_doc),
                         machine=machine, identity=hub_doc.name)
@@ -542,7 +553,9 @@ def _apply_project_memory(
                         name, "local-deleted", "tombstoned-local-deletion",
                         "本機刪除已寫 memory tombstone（hub 保留；對側下次 sync 起抑制）",
                         tombstone.memory_tombstone_path(hub_dir, name), _commit(name)))
-                except (atomicio.AtomicWriteError, OSError) as e:
+                except (atomicio.AtomicWriteError, OSError, ValueError) as e:
+                    # ValueError＝`write_memory_tombstone` 的 identity 結構性守衛（上面兩道閘之後應不可達；
+                    # 真的觸發也只落單檔 error、不外拋 traceback ＝ fail-closed 不寫，不是崩掉整輪 apply）。
                     report.outcomes.append(ApplyOutcome(name, mp.action, "error",
                                                         f"memory tombstone 寫入失敗（已中止該檔）：{e}", kind="memory"))
 

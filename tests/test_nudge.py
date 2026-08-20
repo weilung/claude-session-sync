@@ -135,7 +135,8 @@ class TestNudgeActionabilityGate(unittest.TestCase):
             old = root / "old.md"
             old.write_text(_mem_text(body="oldcontent"), encoding="utf-8")   # 不同內容 → 不同 base_hash
             base = memory.content_hash(memory.load_memory(old))
-            tombstone.write_memory_tombstone(hub / "projB", "a.md", base_hash=base)
+            tombstone.write_memory_tombstone(hub / "projB", "a.md", base_hash=base,
+                                             allow_no_identity=True)   # legacy 檔名鍵 tombstone
             st = State(known_sessions={}, local_sessions={}, known_memory={}, local_memory={})
             plan = scan.build_plan(local, hub, st, identity_fn=_name_match, memory_only=True)
             pb = next(p for p in plan.projects if p.hub_dir and Path(p.hub_dir).name == "projB")

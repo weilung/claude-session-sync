@@ -84,6 +84,10 @@ class ProjectBaseline:
     mem_local_only: list[str] = field(default_factory=list)
     mem_hub_only: list[str] = field(default_factory=list)
     mem_ignored: list[str] = field(default_factory=list)
+    # `--ignore` 點名、但**身分不可判**（frontmatter name 讀不出/非 slug）的單邊 memory：不寫 suppress
+    # tombstone（`identity: null` 會凍結整個專案的 memory 同步、且 hub 墓碑永久無出口，見 tombstone.py 契約）
+    # → 從 `mem_ignored` 移出，改列在此並於預覽誠實標明「忽略不生效」（基線亦不扣除 → 語意一致）。
+    mem_ignore_blocked: list[str] = field(default_factory=list)
     mem_unsafe: bool = False
     status: str = "mapped"        # mapped / skipped-<reason>
     cwds: list[str] = field(default_factory=list)   # 夾內觀察到的**全部** cwd（預覽攤開給使用者知情確認）
@@ -133,6 +137,23 @@ def _mem_names(proj_dir: Path | None) -> tuple[set[str], bool]:
         return set(memory.list_memory_files(memory.memory_dir(proj_dir)).keys()), False
     except memory.UnsafeMemoryDir:
         return set(), True
+
+
+def _split_mem_ignore(names: set[str], *, hub_only: set[str],
+                      local_dir: Path | None, hub_dir: Path | None) -> tuple[list[str], list[str]]:
+    """把「`--ignore` 點名的單邊 memory」分成 (可忽略, 身分不可判不可忽略)。
+
+    忽略＝寫 suppress tombstone，而 tombstone 的 `identity` 取自該 doc 的 frontmatter `name`。取不出來就只能寫
+    `identity: null`——那會讓消費端 `memory_identity_undecidable` 翻真、凍結**整個專案**的 memory 同步，且 hub
+    墓碑永久沒有自然出口。故身分不可判者一律不寫、改在預覽誠實標明（對稱 `memory.classify_memory` 的寫入端
+    身分閘）。代價：該檔下次 `sync` 會照常被視為單邊新檔而複製到對側——**這是可見且可逆的**，遠優於永久凍結；
+    出口是使用者把它的 `name:` 修成合法 slug 後重跑，或直接刪掉該檔。"""
+    ok, blocked = [], []
+    for n in sorted(names):
+        src_dir = hub_dir if n in hub_only else local_dir
+        doc = memory.load_memory(memory.memory_dir(src_dir) / n) if src_dir is not None else None
+        (ok if (doc is not None and doc.name is not None) else blocked).append(n)
+    return ok, blocked
 
 
 def scan_baseline(
@@ -208,6 +229,9 @@ def scan_baseline(
         mem_local_only = sorted(local_m - hub_m)
         mem_hub_only = sorted(hub_m - local_m)
         mem_single = set(mem_local_only) | set(mem_hub_only)
+        mem_ig_ok, mem_ig_blocked = _split_mem_ignore(
+            mem_single & ignore, hub_only=set(mem_hub_only), local_dir=ld,
+            hub_dir=hub_dir if (status == "mapped" and hub_dir) else None)
         projects.append(ProjectBaseline(
             local_dir=str(ld),
             hub_dir=str(hub_dir) if hub_dir else None,
@@ -216,7 +240,7 @@ def scan_baseline(
             both=both, local_only=local_only, hub_only=hub_only,
             ignored=sorted(single & ignore),
             mem_both=mem_both, mem_local_only=mem_local_only, mem_hub_only=mem_hub_only,
-            mem_ignored=sorted(mem_single & ignore), mem_unsafe=(lmu or hmu),
+            mem_ignored=mem_ig_ok, mem_ignore_blocked=mem_ig_blocked, mem_unsafe=(lmu or hmu),
             status=status, cwds=sorted(cwds), asserted=(asserted and status == "mapped"),
         ))
 
@@ -265,10 +289,13 @@ def scan_baseline(
             continue
         hub_s = _stems(hub_dir)
         hub_m, hmu = _mem_names(hub_dir)
+        mem_ig_ok, mem_ig_blocked = _split_mem_ignore(
+            hub_m & ignore, hub_only=hub_m, local_dir=None, hub_dir=hub_dir)
         projects.append(ProjectBaseline(
             local_dir=str(ldir), hub_dir=str(hub_dir), project_key=hub_dir.name, cwd=None,
             hub_only=sorted(hub_s), ignored=sorted(hub_s & ignore),
-            mem_hub_only=sorted(hub_m), mem_ignored=sorted(hub_m & ignore), mem_unsafe=hmu,
+            mem_hub_only=sorted(hub_m), mem_ignored=mem_ig_ok,
+            mem_ignore_blocked=mem_ig_blocked, mem_unsafe=hmu,
             status="mapped", asserted=True, create_local=True))
 
     # 多個 local 撞同一 hub project_key、或同一 cwd → 落地會互覆/誤綁 → 全數 skip（不挑）（codex r9-3）。
@@ -331,6 +358,11 @@ def format_baseline(plan: BootstrapPlan) -> str:
                 lines.append(f"  ⚠ 記憶將被視為可匯入：{', '.join(p.mem_importable)}")
             if p.mem_ignored:
                 lines.append(f"  · 記憶已忽略（寫 suppress tombstone）：{', '.join(p.mem_ignored)}")
+            if p.mem_ignore_blocked:
+                lines.append(
+                    f"  ⚠ 記憶**無法忽略**（frontmatter name 不可判 → 不寫 suppress tombstone，否則會凍結整個"
+                    f"專案的 memory 同步）：{', '.join(p.mem_ignore_blocked)}")
+                lines.append("      → 這些檔下次 sync 仍會被視為單邊新檔複製到對側；要真的忽略請先修好其 `name:`（合法 slug）再重跑。")
     if not plan.mapped:
         lines.append("\n（無已配對專案可建基線；請用 --map <local夾名>=<hub夾名> 明示對應）")
     return "\n".join(lines)
@@ -417,6 +449,12 @@ def apply_baseline(
 
     tombstoned: list[str] = []
     mem_tombstoned: list[str] = []
+    mem_ignore_blocked: list[str] = []   # 身分不可判 → 未寫 suppress tombstone（呼叫端據此提醒使用者）
+    # **基線只能扣「真的寫出墓碑」的那些**（codex memid-r3 critical）：`p.mem_ignored` 是**預覽時**的名單，
+    # 而落地時有兩條路會跳過寫入——不可逆檔名（`is_tombstone_safe_name`）與身分不可判（下面那道閘）。
+    # 拿預覽名單去扣基線 ⇒ 該檔既沒有墓碑、又不在基線 ⇒ 下次 sync 看到它就是「對側新檔」→ **復活**
+    # （違反「拒寫墓碑絕不導致復活」）。留在基線裡才是對的：它就是一個還沒被忽略的普通 memory。
+    mem_suppressed_by_pk: dict[str, set[str]] = {}
     # 1) 建 hub 夾（空 hub 首推）+ ignored 單邊檔 → suppress tombstone（檔留原地、永不複製）。
     for p in plan.mapped:
         hub_dir = Path(p.hub_dir)
@@ -451,17 +489,43 @@ def apply_baseline(
             local_mdir = memory.memory_dir(local_dir) if local_dir else None
             mlk = atomicio.FileLock(
                 tombstone.tombstones_dir(hub_dir) / "memory").acquire_blocking(timeout_s=lock_timeout_s)
+            # leaf-symlink 守衛，**與 `apply._leaf_symlink` 對稱**（claude memid-r6 low 提出，但**實測後理由
+            # 要改**）：它主張的路徑是「preview→apply 之間 leaf 被換成指向界外的 symlink，`src.exists()` 與
+            # `load_memory()` 都跟隨 → 界外檔的 content_hash 與**它的 frontmatter name** 被寫進永久墓碑」。
+            # 那條路**走不通**：`_revalidate` 比對兩側 memory 檔名集，而 `list_memory_files` 跳過 symlink →
+            # 檔名一消失就 `BootstrapChanged` abort（實測；該 finding 標 `[inferred]`、沒跑到這一步）。
+            # 留這道守衛的**真正理由**是剩下那個窗：`_revalidate` 與這裡的寫入之間仍有時間差，而 apply 對
+            # 每個 action 都做同樣的檢查。不可信的 leaf 絕不可當成「使用者確認忽略」而寫抑制墓碑（fail-closed／A3）。
+            # 列舉委派 `scan._symlink_name_keys`（單一真相源，NFC+casefold → 同時堵 exact／`A.md`／`café.md`）；
+            # 夾根本身是 symlink/雲端 reparse 就不跟隨、回空集，另留 exact-path `is_symlink()` 當第二道。
+            _ig_syms: set[str] = set()
+            for _md in (local_mdir, hub_mdir):
+                if _md is not None and memory.reparse_kind(_md) not in ("symlink", "other"):
+                    _ig_syms |= scan._symlink_name_keys(_md)
             try:
                 for name in mem_ig:
                     if not tombstone.is_tombstone_safe_name(name):
                         continue  # 含路徑分隔的不可逆檔名 → 不寫 tombstone（sync classify 另以 blocked-unsupported-name 擋）
+                        # 未寫 → 不進 mem_suppressed_by_pk → 基線不扣（見該變數說明）
                     src = (hub_mdir / name) if name in p.mem_hub_only else (
                         (local_mdir / name) if local_mdir else None)
+                    if (pathsafe.name_key(name) in _ig_syms
+                            or (src is not None and src.is_symlink())):
+                        mem_ignore_blocked.append(f"{p.project_key}:mem:{name}")
+                        continue    # 見上：不可信 leaf → 不讀、不寫墓碑、交人（與 apply 對稱）
                     doc = memory.load_memory(src) if (src and src.exists()) else None
                     base = memory.content_hash(doc) if doc else None  # damaged → None（tombstone 仍擋傳播，走 conflict）
                     identity = doc.name if doc else None              # frontmatter name slug（無 → None）
+                    if identity is None:
+                        # 寫入端身分閘的**第二道**（權威分流在 plan 的 `_split_mem_ignore`，這裡擋 preview→apply
+                        # 之間內容被改成身分不可判的漂移：`_revalidate` 只比檔名集、不比內容）。identity=null 的
+                        # 墓碑會凍結整個專案的 memory 同步且永久無出口 → 寧可不寫。落地後果與 plan 端一致：該檔
+                        # 未被忽略、下次 sync 照常複製到對側（可見且可逆）。
+                        mem_ignore_blocked.append(f"{p.project_key}:mem:{name}")
+                        continue
                     tombstone.write_memory_tombstone(hub_dir, name, base_hash=base,
                                                      machine=machine, identity=identity)
+                    mem_suppressed_by_pk.setdefault(p.project_key or "", set()).add(name)
                     mem_tombstoned.append(f"{p.project_key}:mem:{name}")
             finally:
                 mlk.release()
@@ -484,7 +548,8 @@ def apply_baseline(
             # 全空」基線，下次 sync 會把對側 memory 當「本機已刪」而寫抑制 tombstone。不建 → 該專案 memory 維持
             # blocked-no-baseline（fail-closed），待改實體目錄重 bootstrap。**空集 ≠ 缺欄位**（後者才是 migration）。
             if not p.mem_unsafe:
-                mig = set(p.mem_ignored)
+                # 扣的是**實際寫出墓碑**的那些，不是預覽名單（見 `mem_suppressed_by_pk` 說明）。
+                mig = mem_suppressed_by_pk.get(p.project_key or "", set())
                 s.known_memory[p.project_key] = (set(p.mem_both) | set(p.mem_hub_only)) - mig
                 s.local_memory[p.project_key] = (set(p.mem_both) | set(p.mem_local_only)) - mig
             else:
@@ -530,4 +595,5 @@ def apply_baseline(
         blessed.append(p.project_key or "")
 
     return {"blessed_projects": blessed, "tombstoned": tombstoned,
-            "mem_tombstoned": mem_tombstoned, "hub_fingerprint": fp}
+            "mem_tombstoned": mem_tombstoned, "mem_ignore_blocked": mem_ignore_blocked,
+            "hub_fingerprint": fp}

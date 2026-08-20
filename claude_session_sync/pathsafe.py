@@ -10,9 +10,25 @@ anomaly 各處漏檢的成因）。**leaf 模組、零專案相依**——故 an
 from __future__ import annotations
 
 import os
+import re
 import stat
 import unicodedata
 from pathlib import Path
+
+
+# 身分 slug 判準（memory frontmatter `name` 與 memory tombstone `identity` 共用）。**下放到 leaf 的理由**：
+# 讀端（`memory.plan_memory_pair` 的 `memory_identity_undecidable`）與寫端（`tombstone.write_memory_tombstone`）
+# 必須用**同一把尺**，否則寫端放行的值讀端判成「不可判」＝寫出來的墓碑當場凍結整個專案。`tombstone` 不能 import
+# `memory`（反向循環），所以判準放在兩者都已相依的這個 leaf。
+# 用 **fullmatch**（非 `re.$`）——`$` 會匹配尾隨換行之前，令帶一個尾隨換行的 fact 也被當合法 slug
+# → 漏配對 → 復活（codex P1d gate3 high）。
+_SLUG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
+
+
+def is_identity_slug(s) -> bool:
+    """是否為合法身分 slug（letters/digits/`_`/`-`/`.` 起首為字母數字或 `_`；無空白/換行/引號/其它）。
+    非字串、空字串、含其它字元 → False（一律當「身分不可判」fail-closed）。"""
+    return bool(isinstance(s, str) and _SLUG_RE.fullmatch(s))
 
 
 def name_key(name: str) -> str:

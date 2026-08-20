@@ -10,6 +10,7 @@ P1a：讀 + digest（+ 提供 bootstrap/標記用的簡單 atomic write 原語�
 """
 from __future__ import annotations
 
+import decimal
 import hashlib
 import json
 import os
@@ -19,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from . import atomicio
-from .pathsafe import dir_scannable, safe_project_dir
+from .pathsafe import dir_scannable, is_identity_slug, safe_project_dir
 
 SCHEMA_VERSION = 1
 TOMB_DIR = ".tombstones"
@@ -72,13 +73,19 @@ def tombstones_enumerable(project_dir: str | os.PathLike) -> bool:
     return _tombstones_ok(project_dir) and dir_scannable(tombstones_dir(project_dir))
 
 
+def _json_text(obj: dict) -> str:
+    """tombstone/coverage 的序列化格式（**單一真相源**）——`patch_memory_tombstone_identity` 要拿它
+    做「值有沒有被改到」的事前驗證，兩處若各寫一份就會漂。"""
+    return json.dumps(obj, ensure_ascii=False, indent=2)
+
+
 def _atomic_write_json(path: Path, obj: dict) -> None:
     # `.tombstones` 逃逸專案夾（symlink/junction 指界外）→ **拒寫界外**（e2e gate3 #3）；path.parent=.tombstones、
     # path.parent.parent=專案夾。走 atomicio（fsync + 讀回驗），確保不寫出半截/未落地的 tombstone/coverage（codex r11-3）。
     tdir = Path(path).parent
     if not safe_project_dir(tdir.parent, tdir):
         raise UnsafeTombstonesDir(f".tombstones 為 symlink 或逃逸專案夾，拒絕寫入：{tdir}")
-    atomicio.atomic_write_text(path, json.dumps(obj, ensure_ascii=False, indent=2))
+    atomicio.atomic_write_text(path, _json_text(obj))
 
 
 # ── coverage ─────────────────────────────────────────────────────────────
@@ -293,10 +300,29 @@ def write_session_tombstone(project_dir, sid: str, base_hash: str | None,
 
 def write_memory_tombstone(project_dir, name: str, base_hash: str | None,
                            machine: str | None = None, when: str | None = None,
-                           identity: str | None = None) -> None:
+                           identity: str | None = None, *,
+                           allow_no_identity: bool = False) -> None:
     """寫 memory tombstone。`identity` = 刪除檔的 frontmatter `name`（跨檔身分，A14/§7.2.3）——供偵測
-    「換檔名復活」（present 檔 name 命中此值即使檔名不同 → 不復活）。Block 3 由刪除 doc 的 `.name` 帶入；
-    無 name 的 memory（fm 壞/無 name）→ identity=None，僅靠檔名鍵 tombstone 追蹤（退回 Block 2 行為）。"""
+    「換檔名復活」（present 檔 name 命中此值即使檔名不同 → 不復活）。由刪除 doc 的 `.name` 帶入（`MemoryDoc.name`
+    出廠即過 `_is_slug`，故非 None 必為 slug）。
+
+    ⚠ **契約已改（2026-08-19）**：舊契約是「無 name 的 memory → identity=None，僅靠檔名鍵追蹤（退回 Block 2
+    行為）」。**那條作廢**——`identity: null` 的 memory tombstone 會讓消費端 `memory_identity_undecidable` 翻真，
+    把**整個專案**的 memory 同步凍結（兩側配對檔與單邊 would-copy 全 blocked），而 hub 墓碑永久、沒有自然出口。
+    現行契約：**身分不可判就不寫墓碑**——寫入端（`apply` 的 local-deleted、`bootstrap --ignore`）在呼叫前先擋，
+    分別落 `blocked-tombstone-no-identity` 與「無法忽略」回報。
+
+    `allow_no_identity=True` 是**唯一**的 identity=None 出口，僅供測試造「舊版/對側機器留下的毒墓碑」情境
+    （消費端仍須讀得懂它們，`doctor --fix-memory-identity` 亦以修這種墓碑為職）。產品程式碼一律不得帶此旗標——
+    帶 None 而未開旗標 → `ValueError`（結構性擋住第三個寫入點重蹈覆轍）。"""
+    # 守衛的判準必須是**消費端那把尺**（`is_identity_slug`），不是「不是 None 就好」——`""`／`123`／`"bad slug"`
+    # 都會被 `_valid_tombstone`／`plan_memory_pair` 判成「身分不可判」，寫出去的效果與 `identity: null` 完全一樣
+    # （codex memid-r1 critical：原守衛只擋 None，這三種照樣寫得出毒墓碑）。
+    if not is_identity_slug(identity) and not allow_no_identity:
+        raise ValueError(
+            f"拒絕寫出身分不可判的 memory tombstone（target={name!r}, identity={identity!r}）：非 slug 的 identity "
+            "與 identity=None 一樣會凍結整個專案的 memory 同步，且 hub 墓碑永久無出口。"
+            "呼叫端須在身分不可判時改走 blocked（見本函式 docstring）。")
     _atomic_write_json(
         tombstones_dir(project_dir) / _mem_file(name),
         {
@@ -305,6 +331,47 @@ def write_memory_tombstone(project_dir, name: str, base_hash: str | None,
             "time": when or now_iso(), "identity": identity,
         },
     )
+
+
+def patch_memory_tombstone_identity(project_dir, name: str, identity: str) -> None:
+    """把既有 memory tombstone 的 `identity` 補上／改正（`doctor --fix-memory-identity` 專用）。
+
+    存在理由：`identity` 缺漏的 memory tombstone（舊版本／對側舊機器寫的）會凍結**整個專案**的 memory 同步，
+    而 hub 墓碑永久、沒有自然出口。寫入端已改成「身分不可判就不寫」，但**已經在碟上的**還是要能修。
+
+    **只改 identity，其餘欄位的「值」原封不動保留**（含本程式不認識的欄位）——`time`/`machine` 記的是當初那次
+    刪除的事實，改了就是竄改歷史。⚠ **是值層級不是位元組層級**：本函式走 `json.loads` → 改 identity →
+    `_atomic_write_json`，所以縮排、逸出寫法（`\u0061` → `a`）、數字字面（`1e+00` → `1.0`）會被重新序列化
+    （codex memid-r1 critical 指出原 docstring 寫「逐字保留」是不實宣稱）。這是可接受的：tombstone 是本工具自
+    產的 JSON、無外部位元組契約，`tombstone_dir_digest` 本來就該在墓碑被修改後改變，且本函式持鎖。先以 `_valid_tombstone` 驗過（kind=memory、target 與檔名身分相符）才動；不符 → `ValueError`
+    （壞掉的墓碑不在本函式職權內，交 `blocked-tombstone-corrupt` 走人工）。identity 須為非空字串；**是否為
+    合法 slug、以及該值是否查證得出來，由呼叫端負責**（`doctor` 端要求「hub 現存原檔讀得出 name」且
+    「原檔 content_hash == 墓碑 base_hash」才修，見該處——身分是**查證**出來的，不是猜的）。
+
+    呼叫端須持該專案的 memory 鎖（`<hub>/<pk>/.tombstones/memory`），與 sync 的 memory apply 互斥。"""
+    # 同 `write_memory_tombstone`：判準是消費端那把尺。補上一個非 slug 的身分等於沒修（`plan_memory_pair`
+    # 照樣判不可判、專案照樣凍結），只是把毒墓碑換了個樣子（codex memid-r1 critical）。
+    if not is_identity_slug(identity):
+        raise ValueError(f"identity 須為合法 slug（target={name!r}, identity={identity!r}）")
+    path = tombstones_dir(project_dir) / _mem_file(name)
+    t = _valid_tombstone(path)
+    if t is None or t.kind != "memory" or t.target != name:
+        raise ValueError(f"不是該 memory 的有效 tombstone，拒絕修改：{path}")
+    raw = path.read_text(encoding="utf-8")
+    o = json.loads(raw)
+    o["identity"] = identity
+    # **值層級保留的守衛**：`json.loads` 預設把數字讀成 IEEE754 float，未知欄位若帶超出其精度的數字
+    # （別的工具/未來版本寫的），round-trip 會**悄悄改值** —— 那就違反了「只改 identity」（codex
+    # memid-r4 critical）。用 `Decimal` 精確重讀比對；**保證不了就不修**（fail-closed：凍結雖然難受，
+    # 但竄改別人記在墓碑上的事實更糟，且這種墓碑可以人工處理）。本工具自己寫的欄位全是字串與小整數，
+    # 正常情況不會觸發。
+    expected = json.loads(raw, parse_float=decimal.Decimal)
+    expected["identity"] = identity
+    if json.loads(_json_text(o), parse_float=decimal.Decimal) != expected:
+        raise ValueError(
+            f"拒絕修復：此 tombstone 含本版本無法逐值保留的欄位（target={name!r}）"
+            "——重新序列化會改到 identity 以外的值，請人工處理。")
+    _atomic_write_json(path, o)
 
 
 # A15 ack 帳本檔名（放 `.tombstones/` 內、但**呈現層**、非決策相關）→ 必須排除於決策 digest 之外（見下）。

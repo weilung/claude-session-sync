@@ -69,7 +69,8 @@ class TestMemoryMergeFrom(unittest.TestCase):
         old = self.tmp / "old.md"
         old.write_text(_mem(body="old base"), encoding="utf-8")
         base = memory.content_hash(memory.load_memory(old))
-        tombstone.write_memory_tombstone(self.remote / "projA", "a.md", base_hash=base)
+        tombstone.write_memory_tombstone(self.remote / "projA", "a.md", base_hash=base,
+                                         allow_no_identity=True)   # legacy 檔名鍵 tombstone
         code, out, _ = self._run(["--from", "office", "--map", "projA=projA"])
         self.assertEqual(code, 0)
         self.assertIn("a.md", out)

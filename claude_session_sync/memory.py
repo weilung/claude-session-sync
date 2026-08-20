@@ -34,7 +34,7 @@ from urllib.parse import quote_from_bytes, unquote
 from . import atomicio, tombstone
 from .anomaly import collision_casefolds, is_bulk_local_deletion
 from .canonical import BOM, FileState, canon_hash, decode_bytes
-from .pathsafe import name_key
+from .pathsafe import is_identity_slug as pathsafe_is_identity_slug, name_key
 
 INDEX_FILE = "MEMORY.md"  # 索引檔（由其餘 memory 機械重建，§7.4）——**不**當成一則 memory 參與 diff。
 _FENCE = "---"
@@ -71,16 +71,23 @@ class MemoryDoc:
     body: str
     text: str | None
     decode_error: str | None = None
-    identity: str | None = None  # frontmatter `name` slug（`_fm_ok_identity`）。**只由 fm_ok 的完整 parse 取得**：
-    #   唯完整 parse 能保證頂層 name 唯一（codex gate4）。非 fm_ok（出子集）→ None，跨檔身分留 P2（A14/A17.5）。
+    identity: str | None = None  # frontmatter `name` slug。fm_ok → `_fm_ok_identity`（用已解析的 dict）；
+    #   非 fm_ok → `_scan_identity` 的**完整**寬鬆掃描（2026-08-19）。兩者都掃完整段 frontmatter、都對重複頂層
+    #   鍵 fail-closed，所以「頂層 name 唯一」的保證相同（codex gate4 的但書針對**部分**掃描，見 `_scan_identity`）。
+    #   差別只在 value 的型別判定：hash 需要忠實表示、身分不需要。無 frontmatter 圍欄 → 仍為 None。
 
     @property
     def name(self) -> str | None:
-        """identity = frontmatter `name` slug（exact）。**只由 fm_ok 的完整子集 parse 取得**——唯有掃完整段
-        frontmatter 才能保證頂層 `name` 唯一（重複頂層 name 在 parser 已 fail-closed）；lenient 部分掃描無法保證
-        後段無第二個頂層 name → 不可信（codex P1d gate4）。非 fm_ok（出子集 frontmatter）/ 非 slug name → None
-        （不可判）；此時跨檔身分（duty a/b）退回：**duty b 復活**仍由 tombstone 在場的 `blocked-tombstone-no-identity`
-        守住（資料安全），**duty a 跨檔重複**對非子集 frontmatter 留 P2（A14/A17.5；殘留＝可能重複、非 loss）。"""
+        """identity = frontmatter `name` slug（exact）。**一律由掃完整段 frontmatter 取得**——唯有如此才能保證
+        頂層 `name` 唯一（重複頂層 name 兩條路徑都 fail-closed）；只看開頭的**部分**掃描無法保證後段沒有第二個
+        頂層 name → 不可信（codex P1d gate4），本檔從未採用那種做法。fm_ok 走 `_fm_ok_identity`、非 fm_ok 走
+        `_scan_identity`（2026-08-19 新增，只放寬 value 型別判定）。仍為 None 的情形（claude memid-r5：原本
+        只列了前四項，而**下半那些才是「凍結整個專案」的主要成因**，見 `_scan_identity` 的 blast radius）：
+        無 frontmatter 圍欄、值可能吃掉後續行（`_UNSAFE_LEAD`，含引號未閉合）、無 `name`、`name` 非 slug、
+        `name` 是 unquoted 的 YAML 型別純量、行內沒有冒號、tab 縮排、縮排 ∉ {0, 2}、重複頂層鍵、
+        key 不合 `_KEY_RE` 或本身是型別折疊字面值、空 `key:` 之下沒有 child。此時跨檔身分（duty a/b）退回：
+        **duty b 復活**仍由 tombstone 在場的 `blocked-tombstone-no-identity` 守住（資料安全），**duty a 跨檔重複**
+        留 P2（A14/A17.5；殘留＝可能重複、非 loss）。"""
         return self.identity
 
 
@@ -116,19 +123,74 @@ def _split_frontmatter(text: str) -> tuple[str | None, str]:
     return None, norm  # 開了圍欄但沒收尾 → 不認，整檔當正文（fail-closed）
 
 
+# YAML 的空白**只有 space 與 tab**，而 Python 無參數的 `.strip()` 會吃掉 NBSP、全形空白、VT/FF/FS 等一整批
+# Unicode 空白。拿它剝 key/value 兩端 → `name: fact-slug<NBSP>` 與 `name: fact-slug` 會得到同一個 key、同一個
+# 值、**同一個 content_hash**（cardinal：永不把語意不同的 memory 判成同一 hash），而 `<NBSP>name: x` 更會憑空
+# 生出一個其實不存在的頂層 `name`（真 YAML 的鍵是 "\u00a0name"）。`_is_fence` 早就為了同一個理由改用
+# `rstrip(" ")`，這裡是同一個 class 沒被枚舉乾淨的另外兩處（codex memid-r3 critical）。
+# 註：`_split_frontmatter` 已把 CRLF/CR 正規化成 LF，故不必靠 `.strip()` 去尾隨 `\r`。
+_YAML_WS = " \t"
+
+# ── 空白／分隔判準總表（2026-08-20 窮舉，`tests/test_memory.py::TestWhitespaceClassLedger` 釘住）────
+# 這條 class（「YAML 認為是分隔/內容、Python 認為是空白」）在 review 裡**連中三輪**（r1 換行字元、
+# r3 key/value 兩端、r5 註解起點），每次都是「又漏一處」。根因不是漏字元，是**每遇到一次空白判斷就各自
+# 發明一次**。所以改成一次列完、每一處標明它偏哪一邊；新增任何空白判斷都要進這張表。
+#
+# | # | 判準 | 用在哪 | 相對 YAML | 為什麼可以 |
+# |---|---|---|---|---|
+# | 1 | `_is_fence`：`line[0].isspace()` 拒縮排 | 圍欄 | **嚴**（NBSP/全形起首都不算圍欄） | 與 YAML 同向：那些字元在 YAML 是內容不是縮排，本來就不成圍欄 |
+# | 2 | `_is_fence`：`rstrip(" ")` 只容忍尾隨半形空格 | 圍欄 | **嚴**（`---<TAB>` 被拒，YAML 接受） | 拒了就退整檔 raw hash＝fail-closed；容忍 NBSP 反而會與真 `---` 壓同 hash（codex gate2） |
+# | 3 | `_split_frontmatter`：只切 `\n`（CRLF/CR 已先正規化） | 圍欄定位、strict parse | **兩條路刻意不同**；身分那條另有 NEL/LS/PS 的 fail-closed gate | 見下方「row 3 的真正論證」 |
+# | 4 | `_YAML_WS` 剝 key/value 兩端 | 兩條路 | **一致** | 無參數 `.strip()` 會吃 NBSP → `name: x<NBSP>` 與 `name: x` 同 hash（codex memid-r3 critical，已修） |
+# | 5 | `_COLON_RE = r":(?:\s|$)"` 的 Unicode `\s` | **只有** hash 路徑 | **嚴**（`a:<NBSP>b` 在 YAML 不是 mapping 分隔，我們仍 fail-closed） | 多判成「不安全 plain scalar」＝多退 raw hash，安全方向 |
+# | 6 | `_COMMENT_RE` 的 Unicode `\s` vs `_IDENT_COMMENT_RE` 的 `[ \t]` | 前者 hash、後者身分 | hash **嚴**／身分**一致** | 身分要與 YAML 讀成同一個字串（否則捏造身分，claude memid-r5 high）；hash 只需要 fail-closed，改它會平白動到既有檔案的 hash |
+# | 7 | `load_memory_bytes` 的無參數 `text.strip()` 判 BLANK | 三態 | **寬**（NBSP/全形/VT-only 檔也算 BLANK） | BLANK 的 `content_hash` 是 `None`、不參與 diff → **沒有碰撞面**；效果只是這些檔不同步（fail-closed） |
+#
+# 讀法：**「嚴」＝我們擋掉 YAML 會接受的東西 ⇒ 過度阻擋（凍結，不丟資料）；「寬」只出現在不參與 diff 的
+# 狀態判斷上。**
+#
+# **row 3 的真正論證**（claude memid-r6 medium：原本寫的論證是錯的，實測 `_value("a\x85b") == (True, "a\x85b")`
+# ——`_value` 對含 NEL 的值**不**是 fail-closed，那份 doc 照樣 `fm_ok`）。正確的論證是：
+#   危險的只有「NEL 藏了一個**第二個頂層鍵**」，而鍵一定長成 `key: value` ⇒ **`_COLON_RE` 才是承重的那道**
+#   （`_value("a\x85name: evil")` → `(False, None)` → 整檔退 raw hash）。NEL 後面**沒有** `: ` 時它就不是鍵，
+#   沒有東西被藏起來，那個值就只是一個含 NEL 的字串——YAML 1.2 也是這樣讀（見下）。
+#   → 動 `_COLON_RE` 等於動這條保證，`TestWhitespaceClassLedger.test_3_*` 會紅。
+#
+# **「我們接受了 YAML 不接受的東西」這一格不是空的**（claude memid-r6 medium：原本寫成絕對句，實測有六個
+# 反例）。列出來並各自說明為什麼不可利用——**空集合的宣稱比列清單危險**，因為它讓人不再檢查：
+#   1. `desc: a: b`：PyYAML `ScannerError`，我們解得出身分。刻意（見 `_identity_value` 尾段），中文描述句常有 `: `。
+#   2. `desc: a<NEL/LS/PS>b`：PyYAML（YAML **1.1**）當換行 → 報錯；**YAML 1.2 的 `b-char` 只有 LF 與 CR**，
+#      這三個不是換行。**在 hash 這個方向 1.2 站在我們這邊**：`a<NEL>b` 與 `"a<NEL>b"` 是同一個字串，同 hash 是對的。
+#      ⚠⚠ **不可把這句延伸到身分方向**（codex memid-r7 critical，我原本正是這樣延伸而寫錯的）：身分要問的是
+#      「頂層有哪些鍵」，而那正是兩版答案不同的地方——押 1.1 去切，`# 註解<LS>name: forged` 就會讀出一個
+#      1.2 眼中不存在的鍵。所以身分那條**不選邊、直接放棄**（見 `_scan_identity` 開頭的 gate），hash 這條
+#      維持不動。**同一個規格差異，在兩個方向上的正確處置是相反的。**
+#
+# **1.2 oracle 實跑結果**（2026-08-20，ruamel.yaml 預設 YAML 1.2，104 項）：**危險方向 0**——
+# 沒有任何一個字面值讓工具讀出「1.2 說不存在或不同」的身分，typed-vs-quoted 的 hash 也 0 碰撞。
+# 過度阻擋 18 項，全部是已知且刻意的（`y`/`n`/`yes`/`no`/`on`/`off`／`none`/`None`／`inf`/`nan`/
+# `Infinity`／`2026-8-9`——1.1 當型別、1.2 當字串，我們押 1.1 ⇒ 偏嚴）。
+# 唯一被標出來的 `name: fact-a<TAB>`：**兩個 parser 都報錯，但規格站在我們這邊**——YAML 1.2 的
+# `s-b-comment` 允許 plain scalar 後面接 `s-white+`，尾隨空白本來就不入值。
+# ⚠ **這次差分的限制要記著**：ruamel 是 PyYAML 的 fork（`scan_plain` 相似度 0.87）⇒ 買到的是
+# **另一個版本的 resolver**，**不是**另一個獨立實作。共用 scanner 的地方（如上面那個尾隨 tab）
+# 兩邊會一起錯，差分測不出來。要買實作獨立性得換非 Python 家族的 parser。
+#   3. `name: fact-a<TAB>`（值尾 tab）：PyYAML 報錯，但 YAML 1.2 的 `s-white` 含 tab、plain scalar 的尾隨空白
+#      本來就要剝掉 ⇒ **是 PyYAML 比規格嚴**，不是我們寬。
+#   4. `desc: a<VT>b` / `a<FF>b`：VT/FF 在 1.1 與 1.2 都不是 `c-printable` ⇒ **那份文件兩邊都不合法**，
+#      它的 quoted 雙胞胎同樣不合法 ⇒ 湊不出「一個合法、一個不合法卻同 hash」的配對。
+#   → 這一格的成員全部落在「YAML 版本之間不同調」或「文件兩邊都不合法」，沒有一個能構成 I5 的反例。
+#      實測佐證：r6 用 PyYAML 當 oracle 跑 ~330,000 份文件，**捏造身分 0、無法解釋的 hash 碰撞 0**。
+
 # 合法 frontmatter key 的**正向 allowlist**：拒 list marker `- `、`? ` explicit key、quoted key、含空白等
 # 所有未支援 key 語法（否則 `- a: x` 會被當 key "- a"，反序 list 經 canon 排序後同 hash，codex r2-1）。
 _KEY_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
 
-# 身分 slug 判準（memory name 與 tombstone identity 共用）：用 **fullmatch**（非 `re.$`）——`$` 會匹配尾隨
-# `\n` 前，令 `"fact\n"` 被當合法 slug → 漏配對 → 復活（codex P1d gate3 high）。`\Z` 不容尾隨換行。
-_SLUG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-
-
-def _is_slug(s: str | None) -> bool:
-    """是否為 identity slug（letters/digits/`_`/`-`/`.`，無空白/換行/引號/其它）。tombstone identity 與檔案
-    name 共用同一判準，非 slug 一律當「不可判」fail-closed。"""
-    return bool(s and _SLUG_RE.fullmatch(s))
+# 身分 slug 判準：**單一真相源在 `pathsafe.is_identity_slug`**（leaf，`tombstone` 也 import 得到）。
+# 讀端（本檔的 `memory_identity_undecidable`）與寫端（`tombstone.write_memory_tombstone` /
+# `patch_memory_tombstone_identity`）必須用同一把尺——兩把尺不一致時，寫端放行而讀端判「不可判」的值會寫出
+# 一個當場凍結整個專案的墓碑（codex memid-r1 critical）。本名保留為薄委派，既有呼叫端與測試不動。
+_is_slug = pathsafe_is_identity_slug
 
 # unquoted 值以這些字元起首 → YAML 流式集合/指示符（含 `:`，codex r3）/引號/錨點/清單/註解 → fail-closed。
 # 補齊 YAML c-indicator 全集，避免 `desc: : foo` 的值 ": foo" 被當純字串、與 quoted 壓同 hash。
@@ -150,19 +212,38 @@ _YAML_FLOAT = re.compile(
     r"|[0-9][0-9_]*(?::[0-5]?[0-9])+\.[0-9_]*)$"
     r"|^\.(?:nan|NaN|NAN)$"
 )
+# ⚠ 分隔符是 `[Tt]` **或一段以上的空白/tab**，時區前也容許空白——照 YAML 1.1 timestamp 型別的官方 regex。
+# 少了「一段以上」，`modified: 2026-08-09  01:23:15Z`（兩個空格）就不被判成時間戳 → 與 quoted 版壓成
+# **同一個 content_hash** ⇒ 一次語意更新會被當成沒變、走 suppressed-deleted 而非 conflict-delete-vs-update
+# ＝靜默丟更新（cardinal 違反，codex memid-r4 critical）。放寬 blocklist 一律是**多判成非字串**的方向，
+# 只會多 fail-closed、不可能引入新的 hash 碰撞。
 _YAML_TIMESTAMP = re.compile(
     r"^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}"
-    r"(?:[Tt ][0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?"
-    r"(?:[ ]*(?:Z|[-+][0-9]{1,2}(?::?[0-9]{2})?))?)?$"
+    r"(?:(?:[Tt]|[ \t]+)[0-9]{1,2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]*)?"
+    r"(?:[ \t]*(?:Z|[-+][0-9]{1,2}(?::?[0-9]{2})?))?)?$"
 )
 _COMMENT_RE = re.compile(r"\s#")  # 值中 whitespace+# → YAML 註解起點 → 與 quoted 不同義（codex r2-2）
+# 身分路徑專用的註解判準：**只有 ASCII space/tab 才開得了 YAML 註解**（YAML 的 s-white）。
+# `_COMMENT_RE` 的 `\s` 是 Python 的 Unicode 空白，多認了 NBSP/U+3000/U+2000 區塊等 22 個碼位
+# → `name: fact-a<U+3000># 說明`（中文 IME 全形空白，本專案 frontmatter 就是中文）被切成身分 `fact-a`，
+# 但真 YAML 讀到的是 `fact-a　# 說明`（非 slug）→ 捏造身分（claude memid-r5 high）。
+# ⚠ 兩個常數**不合併**：`_COMMENT_RE` 服務 content_hash，多認空白只是多 fail-closed（退整檔 raw hash，
+# 安全方向），改它會動到既有檔案的 hash；身分這條要的是「跟 YAML 讀成一樣」，兩者取捨本來就不同。
+_IDENT_COMMENT_RE = re.compile(r"[ \t]#")
 _COLON_RE = re.compile(r":(?:\s|$)")  # 值中 `: ` 或結尾 `:` → 非安全 plain scalar（mapping 分隔）→ fail-closed（codex gate）
 # decode_bytes 對這些 BOM（UTF-16/32 LE/BE）會在文字保留**一個**前置 ﻿；utf-8-sig 已被 codec 消耗、不在此列。
 _CODEC_LEFTOVER_BOM = (b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff", b"\xff\xfe", b"\xfe\xff")
 
 
 def _is_number_like(val: str) -> bool:
-    """Python 能解析成 int/float 的數字形（補正規表達式漏掉的 e 記號/底線等）；寧可多判 → fail-closed。"""
+    """Python 能解析成 int/float 的數字形（補正規表達式漏掉的 e 記號/底線等）；寧可多判 → fail-closed。
+
+    已知過度阻擋、**刻意不修**（claude memid-r5 medium）：`1e3`／`inf`／`nan`／`Infinity` 這些 Python 的
+    `float()` 吃得下、但 YAML 1.1（PyYAML）讀成字串的字面值，會讓 `name: 1e3` 這種**合法 slug** 的刪除永遠
+    傳不出去。不修的理由是**兩版 YAML 不同調**：`1e3` 在 YAML 1.2 core schema 的 float regex 底下**是**浮點數
+    （1.1 要求有小數點），所以放行等於賭對側用的是 1.1 讀法——賭錯就是把 `name: 1e3` 與 `name: "1e3"` 折成
+    同一身分（cardinal）。而本函式同時服務 content_hash（`_value`），放寬就動到既有檔案的 hash。
+    代價（`inf`/`nan` 這種沒有任何 YAML 版本會讀成數字的，也一起被擋）已知、方向 fail-closed、真實資料 0 例。"""
     v = val.replace("_", "")
     if v in ("", "+", "-", ".", "+.", "-."):
         return False
@@ -211,9 +292,209 @@ def _value(val: str) -> tuple[bool, str | None]:
 def _fm_ok_identity(frontmatter: dict | None) -> str | None:
     """fm_ok 檔的身分 = 頂層 `name`（slug 化）。**只由完整子集 parse 取得**（codex P1d gate4）：唯有掃完整段
     frontmatter 才能保證頂層 `name` **唯一**（重複鍵在 `_parse_frontmatter_block` 已 fail-closed）；任何只看開頭的
-    lenient 掃描都可能漏掉後段第二個頂層 name → 漏配對/誤身分（不可靠）。非 fm_ok（出子集）檔身分一律 None，
-    其跨檔身分留 P2（A14/A17.5）；content_hash 仍走 raw fallback、可按檔名同步。"""
+    lenient **部分**掃描都可能漏掉後段第二個頂層 name → 漏配對/誤身分（不可靠）。
+    ⚠ 2026-08-19 起，非 fm_ok 檔**不再**一律 None：改由 `_scan_identity` 的**完整**寬鬆掃描取身分——它保留了
+    上述唯一性保證（掃到最後一行、重複頂層鍵 fail-closed），只放寬 value 的型別判定。content_hash 不受影響、
+    仍走 raw fallback。"""
     nm = frontmatter.get("name") if frontmatter else None
+    return nm if isinstance(nm, str) and _is_slug(nm) else None
+
+
+# YAML 1.1 的換行字元全集（CRLF 要先於單獨的 CR）。`_scan_identity` 用它切行——見該處說明。
+_YAML_LINEBREAK = re.compile("\r\n|[\n\r\x85\u2028\u2029]")
+# **兩版 YAML 不同調的那三個**：1.1 當換行、1.2（`b-char` 只有 LF/CR）不當換行。出現任一個 ⇒ 同一份
+# frontmatter 有兩種合法讀法、而兩種讀法對「頂層有哪些鍵」的答案不同 ⇒ 身分不可判（codex memid-r7 critical）。
+_AMBIGUOUS_LINEBREAK = ("\x85", "\u2028", "\u2029")
+
+
+def _is_quoted_scalar(val: str) -> bool:
+    """值是否為**閉合**的成對引號純量（→ YAML 一律讀成字串，不做隱式型別折疊）。
+
+    ⚠ 不可只比 `val[0] == val[-1]`（claude memid-r5 critical）：`description: "C:\\"` 結尾的引號是**跳脫**
+    的（單引號版是 `'it''`），真 YAML 會繼續往後面幾行掃 → 下一行的 `name: fact-a` 根本不是頂層鍵。而
+    `_identity_value` 是**先**問這裡、命中就 return，`_UNSAFE_LEAD` 那道連跑都沒跑到 → 一份 YAML 眼中
+    「完全沒有 name」的文件會捏出身分 `fact-a` 寫進永久墓碑（違反「永不把語意不同的 memory 判成同一身分」）。
+    所以這裡要真的掃過跳脫序列，確認閉合引號**就是最後一個字元**；掃不到閉合就回 False，讓 `_UNSAFE_LEAD`
+    以「值可能吃掉後續行」fail-closed。
+    """
+    if len(val) < 2 or val[0] not in ("'", '"') or val[-1] != val[0]:
+        return False
+    q, i = val[0], 1
+    while i < len(val):
+        if q == '"' and val[i] == "\\":
+            i += 2          # 雙引號：`\` 吃掉下一個字元（`\"`、行尾續行的 `\` 都在此）
+            continue
+        if val[i] == q:
+            if q == "'" and val[i + 1: i + 2] == "'":
+                i += 2      # 單引號：`''` 是跳脫的引號，不是結尾
+                continue
+            return i == len(val) - 1    # 閉合引號必須就是最後一個字元（`"a"b"` → 不算閉合）
+        i += 1
+    return False            # 掃到底都沒閉合 → 會吃掉後續行
+
+
+def _identity_value(val: str) -> tuple[bool, str | None]:
+    """`_value()` 的**身分專用**寬鬆版：只擋「會改變區塊結構」的值，不管型別忠實性。
+
+    與 `_value()` 的分工——`_value()` 服務 **content_hash**，任何無法忠實表示的值都必須 fail-closed，
+    否則 `x: 2024-06-20` 與 `x: "2024-06-20"` 壓成同一 hash（cardinal：永不把語意不同的 memory 判成同一
+    hash，codex r1-1/r2-2）。**身分不需要那個保證**：身分只取頂層 `name`，而 name 還要再過 `_is_slug`。
+    slug 不含空白/引號/反斜線/冒號，所以放寬型別判定不會把髒值變成合法身分。
+    ⚠ **但 `name` 自己的值例外**：`name: 123`（YAML int）與 `name: "123"`（str）是**兩個不同的文件**，折成同一
+    身分會讓其中一則被當成另一則的換檔名復活而抑制 → `_scan_identity` 對頂層 `name` 另外要求「不是 unquoted
+    的 YAML 型別純量」（見該處）。本函式服務的是**結構掃描**，型別把關在那裡做。
+    ⚠ 那道守衛驗的必須是**本函式回傳的 scalar**（切完行尾註解之後那一截），不是進來的原始 val——本函式會
+    正規化 `name` 自己的值，而被正規化掉的部分正好可以讓型別字面值躲過守衛（claude memid-r5 critical）。
+
+    **仍然 fail-closed 的**：值以 `_UNSAFE_LEAD` 起首。那一類（區塊純量 `|`/`>`、流式 `[`/`{`、錨點、
+    未閉合引號）**會吃掉後續行** → 後面的 `key: value` 其實不是頂層鍵 → 頂層 `name` 唯一性不再成立。
+    這正是 `_fm_ok_identity` docstring 擔心的東西，所以這裡不能放行。
+    """
+    if not val:
+        return True, ""  # 不會走到（空值在呼叫端當巢狀父）；防 val[0] IndexError
+    if _is_quoted_scalar(val):
+        return True, val[1:-1]  # 引號內的 escape/同款引號放行：解不忠實無所謂，slug 判準會擋掉髒值
+    if val[0] in _UNSAFE_LEAD:
+        # 已知過度阻擋、**刻意不修**（claude memid-r5 medium，F5 的爆炸半徑）：這一刀是**整份文件**級的
+        # （回 None → `_scan_identity` 整段放棄 → `plan_memory_pair` 的 `local_unreadable` 翻真 → 那個專案
+        # 每一則正當的 local-deleted 都變成 blocked-tombstone-no-identity），而其中兩種形狀**證明上吃不掉
+        # 後續行**：閉合的單行 flow 序列 `tags: [a, b]`（`tests/test_memory.py` 已把它釘成刻意行為）、
+        # 以及帶行尾註解的引號值 `description: "x" # note`（`_is_quoted_scalar` 因為尾字元是 `e` 而不成立，
+        # 於是掉進這裡）。要放行就得再寫一支「證明閉合」的掃描器——那正是 F2 出事的地方，而真實資料上
+        # 本機 11 個 local 專案**沒有一個**踩到（`MEMORY.md` 由 `INDEX_FILE` 排除，不算現存檔）→
+        # 風險大於收益，記帳不動手。方向是 fail-closed（凍結、不是丟資料），出口是修該檔的值。
+        return False, None      # 可能跨行 → 結構不可信 → 整段放棄
+    # unquoted 值的行尾註解：YAML 會把它整段丟掉，值是 `#` **之前**那一截。身分端跟著 YAML 走
+    # （`name: fact # why` 的身分就是 `fact`），否則一個純呈現層的註解會讓刪除傳不出去、
+    # `bootstrap --ignore` 忽略不掉、doctor 也修不了（codex memid-r4 critical，過度阻擋）。
+    # 不會製造碰撞**要靠兩個條件同時成立**（claude memid-r5：兩個當時都不成立）：
+    #   ① 註解起點必須跟 YAML 一樣只認 ASCII space/tab（`_IDENT_COMMENT_RE`，不是 `_COMMENT_RE` 的 `\s`）；
+    #   ② `name` 的型別守衛必須驗**切完之後**的 head，不是驗原始 val（見 `_scan_identity`）。
+    # 少任何一個，`name: 123 # x`／`name: fact-a<NBSP># x` 就會折成 `'123'`／`'fact-a'`，與另一份語意不同的
+    # memory 撞成同一身分。原本寫的理由（quoted 的 `name: "fact # why"` 含空白會被 `_is_slug` 擋掉）只講到
+    # quoted 那一半，unquoted 這半才是漏洞所在。
+    # content_hash **不走這裡**（`_value` 對值中 ` #` 仍 fail-closed），故 hash 忠實度不受影響。
+    m = _IDENT_COMMENT_RE.search(val)
+    if m:
+        head = val[: m.start()].rstrip(_YAML_WS)
+        return (True, head) if head else (False, None)
+    # 值中 `: ` 放行的已知代價（claude memid-r5 low，刻意保留）：`description: a: b` 這種**根本不是合法 YAML**
+    # 的文件也解得出身分（PyYAML 直接 ScannerError）。那種文件「真正的頂層 name」無從定義，所以寫進墓碑的
+    # 身分沒有任何 YAML 讀法可驗證。留著是因為真實的 Claude Code memory 常在描述句裡寫 `：`／`: `，擋掉會
+    # 大量誤傷；而身分還要再過 `_is_slug`，髒值進不來。
+    return True, val            # 型別折疊（`modified: 2026-08-09T…`）、值中 `: ` 放行
+
+
+def _scan_identity(fm_text: str) -> str | None:
+    """非 fm_ok 檔的身分 = 頂層 `name`（slug）。**完整掃描**、保留 key 層級的所有結構規則與重複頂層鍵
+    偵測，只放寬 value 的型別/忠實性判定（`_identity_value`）。
+
+    為什麼這不違反 `_fm_ok_identity` 的但書：那條但書針對的是「只看開頭的 **lenient 部分掃描**」——它無法
+    保證後段沒有第二個頂層 `name`。本函式掃到最後一行，重複頂層鍵一律 fail-closed，**唯一性保證與 strict
+    parse 相同**；能吃掉後續行的值（`_UNSAFE_LEAD`）也照樣擋。差別只在「這個值 YAML 會折成什麼型別」，
+    而那個問題只有 content_hash 需要答（見 `_identity_value`）。
+    ⚠ 這句「唯一性保證相同」**整個押在 `_is_quoted_scalar` 真的證明了引號閉合**——它是 `_UNSAFE_LEAD` 前面
+    那道 early return，一旦它把未閉合的引號值當成閉合，`_UNSAFE_LEAD` 就整個被繞過去（claude memid-r5
+    critical，已修）。改那支函式前先讀它的 docstring。
+
+    存在理由（2026-08-19 實測）：Claude Code 自己的 memory 寫入器會寫**不加引號的 ISO 時間戳**
+    `modified: 2026-08-09T01:23:15.897Z` → `_YAML_TIMESTAMP` 命中 → strict parse 整段回 None → 身分不可判。
+    本機 120 個真實 memory 檔中有 20 則因此判不出身分（17 則的成因就是這個 `modified:`），而身分不可判會令
+    `local_unreadable` / `memory_identity_undecidable` 把**整個專案**的刪除傳播與 copy 擋死。修好後 20 → 3
+    （剩下 3 則是 `name:` 寫成整句英文、非 slug ＝ 資料問題，不是解析問題）。**content_hash 完全未動。**
+    """
+    result: dict[str, Any] = {}
+    parent: str | None = None
+    nested_seen: set[str] = set()
+    parent_count = 0
+    # **切行要用 YAML 的整組換行字元，不能只切 `\n`**（codex memid-r1 critical）：YAML 1.1 也把 CR、NEL
+    # (U+0085)、LS (U+2028)、PS (U+2029) 當換行。只切 `\n` 的話 `description: x<NEL>name: hidden` 會整段留在
+    # 前一個值裡 → 第二個頂層 `name` 隱形 → 重複頂層鍵偵測看不到它 → 「頂層 name 唯一」的保證失守，而那正是
+    # 本函式敢放寬型別判定的唯一依據。切開之後，隱藏行要嘛撞重複鍵、要嘛不成 `key: value` → 兩條路都 fail-closed。
+    # 註：strict parser 不受此害（值裡含 `: ` 會被 `_value` fail-closed），故 content_hash 不受影響——已實測。
+    #
+    # ⚠⚠ **但「切不切」這件事本身，兩版 YAML 不同調 ⇒ 只要出現這三個字元，身分就是不可判的**
+    # （codex memid-r7 critical）。YAML 1.1（PyYAML 就是這一版）把 NEL/LS/PS 當換行；**YAML 1.2 的
+    # `b-char` 只有 LF 與 CR**，不當換行。於是同一份文件有兩種讀法，而**兩邊都會出事**：
+    #   · 我們切（＝押 1.1）：`description: safe # 註解<LS>name: forged` 在 1.2 眼中整行都是註解、
+    #     mapping 裡**根本沒有 name**，我們卻讀出 `forged` → 捏造身分，與一則真的叫 `forged` 的 memory 撞號。
+    #   · 我們不切（＝押 1.2）：`description: x<NEL>name: hidden` 在 1.1 眼中 `name: hidden` 是真的頂層鍵，
+    #     不切就看不到它 → 重複頂層鍵偵測失守（那正是 codex memid-r1 當初要修的）。
+    # 押哪一版都會在另一版下捏造身分，而我們無從得知對側／使用者的讀法 → **不選邊，整段放棄**。
+    # 代價是過度阻擋（凍結，不丟資料），實測本機 120 個真實檔命中 **0 則**，零代價。
+    # ⚠ 這也是 r6 那 330,000 份文件的差分測試**結構上抓不到**這條的原因：它的 oracle 是 PyYAML＝YAML 1.1，
+    # 與工具押同一邊 → oracle 與工具永遠同意。**oracle 與被測對象共用同一個偏誤時，樣本數再大也證不了東西。**
+    # ⚠ **REVIEW 債（2026-08-20 登記）**：這道 gate、`_AMBIGUOUS_LINEBREAK` 常數、以及 r7 之後新增/更新的
+    # 那批測試，**沒有經過任何第三方 review 輪次**（r7 是 revise，這些是照它的 finding 修出來的）。
+    # 不另外跑一輪的理由：**失效模式有界**——這道只會讓程式「拒絕更多」，不可能造成錯誤身分或 hash 變動，
+    # 最壞就是過度阻擋（凍結、交人），而實測本機 120 個真實檔命中 0 則。
+    # 👉 **下次動到 `_scan_identity` 時，要把這一段一起送審。**
+    if any(c in fm_text for c in _AMBIGUOUS_LINEBREAK):
+        return None
+    for raw in _YAML_LINEBREAK.split(fm_text):
+        if raw.strip(_YAML_WS) == "":
+            continue
+        stripped = raw.lstrip(" \t")
+        # 整行註解是 YAML 的呈現層，對 mapping 毫無影響 → 跳過。不跳的話下面「沒有冒號就整段放棄」
+        # 會把一份只是寫了註解的正常 memory 判成身分不可判（codex memid-r4 critical，過度阻擋）。
+        # 只在**身分掃描**這條路跳過；`_parse_frontmatter_block`（content_hash）維持原樣不動——那條
+        # 路寧可退回整檔 raw hash 也不要為了 cosmetic 放寬，兩條路的取捨本來就不同。
+        if stripped.startswith("#"):
+            continue
+        leading = raw[: len(raw) - len(stripped)]
+        if "\t" in leading or ":" not in stripped:
+            return None
+        indent = len(leading)
+        key, _, after = stripped.partition(":")
+        if after and after[0] != " ":
+            return None  # `key:value` 在 block mapping 是 plain scalar、不是 key:value（同 strict）
+        key, val = key.strip(_YAML_WS), after.strip(_YAML_WS)
+        if not _KEY_RE.match(key) or _is_yaml_nonstring(key):
+            return None
+        if indent == 0:
+            if parent is not None and parent_count == 0:
+                return None  # 前一個 `key:` 無 child（null/空 map 歧義）
+            if key in result:
+                return None  # **重複頂層鍵 → 身分不可信**（唯一性保證的來源，同 strict）
+            if val == "":
+                result[key] = {}
+                parent, nested_seen, parent_count = key, set(), 0
+            else:
+                ok, scalar = _identity_value(val)
+                if not ok:
+                    return None
+                # `name` 自己的值必須是**真字串**（codex memid-r1 critical）：unquoted 而會被 YAML 折成
+                # 非字串純量者（`name: 123` / `true` / `null` / `2026-08-19` / `0755`）不是字串 slug。
+                # 放行的話 `name: 123`（int）與 `name: "123"`（str）會折成同一身分 → 兩則語意不同的 memory
+                # 共用身分 → 其中一則會被當成另一則的「換檔名復活」而抑制（違反「永不把語意不同的 memory 判成
+                # 同一身分」）。這條只約束 `name` **自己的值**；其餘鍵的值照樣放寬型別判定——`d7319cd` 要救的
+                # 是 `modified:` 那類**別的鍵**害整段解不出來，與此無關。實測真實 120 檔命中 0 則，零代價。
+                # ⚠ 守衛要驗 **`scalar`（真正拿去當身分的那一截）**，不是原始 `val`（claude memid-r5 critical）：
+                # `_identity_value` 已經把行尾註解切掉了，`name: 123 # tag` 的 val 是 `123 # tag`（不像數字、
+                # 守衛放行），scalar 卻是 `123` → 與 `name: "123"`（真字串）折成同一身分。7/7 型別字面值全中
+                # （`true`/`null`/`0755`/`2026-08-09`/ISO 時間戳…）。兩個都驗是刻意的：val 那半是既有保證，
+                # 就算日後 `_identity_value` 的正規化再變，這道也不會又被繞過去。
+                if (key == "name" and not _is_quoted_scalar(val)
+                        and (_is_yaml_nonstring(val) or _is_yaml_nonstring(scalar or ""))):
+                    return None
+                result[key] = scalar
+                parent = None
+        elif indent == 2:
+            if parent is None or not isinstance(result.get(parent), dict) or val == "":
+                return None
+            if key in nested_seen:
+                return None
+            ok, scalar = _identity_value(val)
+            if not ok:
+                return None
+            nested_seen.add(key)
+            result[parent][key] = scalar
+            parent_count += 1
+        else:
+            return None
+    if parent is not None and parent_count == 0:
+        return None
+    nm = result.get("name")
     return nm if isinstance(nm, str) and _is_slug(nm) else None
 
 
@@ -228,7 +509,7 @@ def _parse_frontmatter_block(fm_text: str) -> dict | None:
     nested_seen: set[str] = set()    # 該巢狀層已見子鍵（查重）
     parent_count = 0                 # 當前 parent 已收的 child 數（空 `key:` 須 fail-closed，codex gate）
     for raw in fm_text.split("\n"):
-        if raw.strip() == "":
+        if raw.strip(_YAML_WS) == "":
             continue
         stripped = raw.lstrip(" \t")
         leading = raw[: len(raw) - len(stripped)]
@@ -239,7 +520,7 @@ def _parse_frontmatter_block(fm_text: str) -> dict | None:
         if after and after[0] != " ":
             return None  # `key:value`（冒號後非空白）在 YAML block mapping **不是** key:value 而是 plain scalar →
             #            子集外、fail-closed（否則 `name:dup` 被當 {name:dup} 與 `name: dup` 同 hash＝conflation，codex gate4）
-        key, val = key.strip(), after.strip()
+        key, val = key.strip(_YAML_WS), after.strip(_YAML_WS)
         if not _KEY_RE.match(key) or _is_yaml_nonstring(key):
             return None  # 非 allowlist key（list marker/quoted/含空白）或 YAML 會型別折疊的 key（true/1…）→ 子集外（codex r2-1/gate）
         if indent == 0:
@@ -330,8 +611,11 @@ def load_memory_bytes(raw: bytes) -> MemoryDoc:
             # fm_ok：strict parse 懂結構、保證頂層 name 唯一 → 取其 slug 為身分（codex gate4）。
             return MemoryDoc(FileState.OK, parsed, True, _normalize_body(body_text), text,
                              identity=_fm_ok_identity(parsed))
-    # 非 fm_ok（含無圍欄 fm_text=None）：身分不可判 → None（跨檔身分留 P2，A14/A17.5）；content_hash 走 raw fallback。
-    return MemoryDoc(FileState.OK, None, False, _normalize_body(text), text, identity=None)
+    # 非 fm_ok（含無圍欄 fm_text=None）：content_hash 仍走 raw fallback（**不放寬**，型別折疊撞 hash 是真風險）。
+    # 身分則改走 `_scan_identity` 的完整寬鬆掃描——出子集的是**值**，頂層 `name` 的唯一性不受影響（見該函式）。
+    # 無圍欄（fm_text 為 None）→ 沒有 frontmatter 可掃 → 身分仍不可判。
+    return MemoryDoc(FileState.OK, None, False, _normalize_body(text), text,
+                     identity=_scan_identity(fm_text) if fm_text is not None else None)
 
 
 # Windows reparse-tag 精確分流（fresh gate ccdir-g1）：directory junction（MOUNT_POINT）是使用者刻意的同機共用
@@ -781,7 +1065,13 @@ def classify_memory(
     memory tombstone）→ would-copy 單邊檔**與兩側配對檔**皆無法排除是其換檔名復活 → `blocked-tombstone-no-identity`
     （fail-closed，codex P1d-r1 high/medium + r2 high〔兩側〕；正常 Block 3 恆寫 identity，此閘僅救援壞/缺 identity
     標記，且**不搶** local-deleted/known-deleted/baseline 等刪除/更具體閘）。`tomb_identities` 空且無不可判 tombstone
-    （或檔無可判定 name）→ 退回 Block 2 純檔名行為。"""
+    （或檔無可判定 name）→ 退回 Block 2 純檔名行為。
+
+    **寫入端身分閘（2026-08-19）**：`local-deleted` 另需「被刪 doc 的身分**可判**」——hub 側現存檔 `.name` 為 None
+    → `blocked-tombstone-no-identity`，不寫刪除 tombstone。理由是寫出去的 `identity: null` 墓碑會反過來令
+    `memory_identity_undecidable` 翻真、把**整個專案**的 memory 同步凍結，且 hub 墓碑永久無自然出口（見該處註解）。
+    此閘令 `tombstone.write_memory_tombstone` 舊契約「無 name → identity=None，退回 Block 2 檔名鍵追蹤」對
+    **sync 寫入端**作廢（bootstrap `--ignore` 端對稱處理），兩者已同步改寫。"""
     if not tombstone.is_tombstone_safe_name(name):
         return MemoryPlan(name, "blocked-unsupported-name", None,
                           "memory 檔名含路徑分隔字元（斜線/反斜線）→ tombstone 檔名 sanitize 不可逆、"
@@ -848,6 +1138,17 @@ def classify_memory(
         if local_unreadable:
             return MemoryPlan(name, "blocked-tombstone-no-identity", None,
                               "本機刪除疑似改名：local 有無法解析身分的現存檔（可能是此事實改名目標）→ 不自動寫刪除 tombstone，交人")
+        # **寫入端身分閘（2026-08-19）**：apply 寫的 memory tombstone，其 `identity` ＝被刪 doc 的 frontmatter
+        # `name`（由**鎖內 hub 檔**讀）。取不出來（無圍欄/無 name/非 slug/檔損）就會寫出 `identity: null` 的墓碑，
+        # 而那會讓 `memory_identity_undecidable` 翻真 → **整個專案**的 memory 同步凍結（兩側配對檔與單邊 would-copy
+        # 全數 blocked），且 hub 墓碑永久、**沒有自然出口**（不像 bulk 可分批繞過）。
+        # 故改為 fail-closed 不寫：hub 檔留著、local 保持已刪 ⇒ **不會復活**（A3 不變），代價只是這幾則永遠
+        # `reported`，出口是使用者把該檔的 `name:` 修成合法 slug（或直接連 hub 檔一起處理）。
+        # 對稱性：與上面 `local_unreadable`（改名盲區）同動作同精神——**身分講不清楚就不寫刪除標記**。
+        if hf is None or load_memory(hf).name is None:
+            return MemoryPlan(name, "blocked-tombstone-no-identity", None,
+                              "被刪 memory 的 frontmatter 身分不可判（name 讀不出/非 slug）→ 寫出的 tombstone 會是 "
+                              "identity=null、凍結整個專案的 memory 同步 → 不自動寫刪除 tombstone，交人（請修好該檔 name:）")
         return MemoryPlan(name, "local-deleted", None,
                           "已知 local memory 消失（本機刪除）→ 寫 hub tombstone 通知對側（不刪 hub 歸檔，A3）")
     # 單邊 copy 來源也要過損壞閘（對稱 codex r14-2）：damaged（0-byte/全空白/解碼錯）不複製散播。

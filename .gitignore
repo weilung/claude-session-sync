@@ -11,6 +11,9 @@ spikes/_work/
 *.dump.txt
 *.union.jsonl
 
+# 外部 reviewer 跑測試時的暫存工作區（沙箱只准它寫這裡），不入庫
+.review-tmp/
+
 # OS / editor
 .DS_Store
 Thumbs.db

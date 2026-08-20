@@ -1,6 +1,7 @@
 import os
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 from claude_session_sync import bootstrap, memory, state as state_mod, tombstone
@@ -360,6 +361,88 @@ class TestBootstrapMemory(unittest.TestCase):
         self.assertEqual(tomb.base_hash, expect)
         s = state_mod.load_or_none(self.state_path)
         self.assertNotIn("secret.md", s.known_memory["projA"])  # 被忽略者不入基線
+
+    def test_memory_ignore_blocked_when_identity_undecidable(self):
+        # 寫入端身分閘（對稱 sync 的 local-deleted）：`--ignore` 點到身分不可判的 memory → **不寫** suppress
+        # tombstone（`identity: null` 會凍結整個專案的 memory 同步、hub 墓碑永久無出口），改列在
+        # `mem_ignore_blocked` 誠實回報。代價（該檔仍會被複製到對側）可見且可逆，遠優於永久凍結。
+        self._mkproj(self.local, "projA", ["s1"])
+        hd = self._mkproj(self.hub, "projA", ["s1"])
+        self._mkmem(hd, {"bad.md": "---\ndescription: d\n---\nbody\n",   # 無 name → 不可判
+                         "ok.md": _mem("ok-fact")})
+        plan = self._plan(ignore={"bad.md", "ok.md"})
+        p = plan.projects[0]
+        self.assertEqual(p.mem_ignored, ["ok.md"])
+        self.assertEqual(p.mem_ignore_blocked, ["bad.md"])
+        self.assertEqual(p.mem_importable, ["bad.md"])        # 忽略不生效 → 仍算可匯入（預覽誠實）
+        self.assertIn("無法忽略", bootstrap.format_baseline(plan))
+        summary = bootstrap.apply_baseline(plan, self.hub, self.state_path)
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hub / "projA", "bad.md"))
+        self.assertIsNotNone(tombstone.find_memory_tombstone(self.hub / "projA", "ok.md"))
+        self.assertEqual(summary["mem_ignore_blocked"], [])   # plan 端已分流 → apply 端無漂移
+        s = state_mod.load_or_none(self.state_path)
+        self.assertIn("bad.md", s.known_memory["projA"])       # 未忽略 → 照常入基線
+        self.assertNotIn("ok.md", s.known_memory["projA"])
+
+    def test_memory_ignore_identity_drift_between_preview_and_apply(self):
+        # preview→apply 之間內容被改成身分不可判（`_revalidate` 只比檔名集、不比內容）→ apply 端第二道閘
+        # 仍不寫毒墓碑，並回報到 summary。
+        self._mkproj(self.local, "projA", ["s1"])
+        hd = self._mkproj(self.hub, "projA", ["s1"])
+        self._mkmem(hd, {"secret.md": _mem("secret-fact")})
+        plan = self._plan(ignore={"secret.md"})
+        self.assertEqual(plan.projects[0].mem_ignored, ["secret.md"])
+        (hd / "memory" / "secret.md").write_text("---\ndescription: d\n---\nbody\n", encoding="utf-8")
+        summary = bootstrap.apply_baseline(plan, self.hub, self.state_path)
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hub / "projA", "secret.md"))
+        self.assertEqual(summary["mem_ignore_blocked"], ["projA:mem:secret.md"])
+        # **沒寫墓碑就不可以扣基線**：既無墓碑又不在基線 ⇒ 下次 sync 把它當對側新檔 → 復活
+        # （codex memid-r3 critical；原測試只看墓碑與 summary，看不到 state）。
+        st = state_mod.load_or_none(self.state_path)
+        self.assertIn("secret.md", st.known_memory["projA"])   # 此例是 hub-only → 看 hub 基線
+
+    @unittest.skipUnless(_caps.CAN_SYMLINK, "本機不能建 symlink")
+    def test_memory_ignore_leaf_symlink_blocked(self):
+        # claude memid-r6 low（**理由經實測修正**）：finding 主張的路徑走不通——`_revalidate` 比對兩側 memory
+        # 檔名集，而 `list_memory_files` 跳過 symlink，所以 leaf 一變 symlink 就先 `BootstrapChanged` abort。
+        # 這裡把 `_revalidate` patch 掉，測的是**剩下那個窗**：復驗通過之後、寫入之前才發生的替換。
+        # 期望：不讀、不寫墓碑、回報到 mem_ignore_blocked（與 `apply._leaf_symlink` 對稱）。
+        # ⚠ 先驗「沒有 patch 時 `_revalidate` 真的擋得住」——否則這個 patch 會把一個真實防線測掉。
+        ld = self._mkproj(self.local, "projA", ["s1"])
+        self._mkproj(self.hub, "projA", ["s1"])
+        self._mkmem(ld, {"secret.md": _mem("secret-fact")})
+        plan = self._plan(ignore={"secret.md"})
+        self.assertEqual(plan.projects[0].mem_ignored, ["secret.md"])
+        outside = Path(self.tmp) / "outside.md"
+        outside.write_text(_mem("someone-elses-fact"), encoding="utf-8")
+        leaf = ld / "memory" / "secret.md"
+        leaf.unlink()
+        os.symlink(str(outside), str(leaf))
+        with self.assertRaises(bootstrap.BootstrapChanged):
+            bootstrap.apply_baseline(plan, self.hub, self.state_path)   # 第一道：復驗就 abort
+        with mock.patch.object(bootstrap, "_revalidate", lambda _p: None):
+            summary = bootstrap.apply_baseline(plan, self.hub, self.state_path)
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hub / "projA", "secret.md"))
+        self.assertEqual(summary["mem_ignore_blocked"], ["projA:mem:secret.md"])
+        self.assertEqual(summary["mem_tombstoned"], [])
+        # 沒寫墓碑 → 不可扣基線（與 memid-r3 那條同 class）
+        st = state_mod.load_or_none(self.state_path)
+        self.assertIn("secret.md", st.local_memory["projA"])
+
+    def test_unsupported_name_ignore_does_not_deduct_baseline(self):
+        # 同一個 class 的另一個實例（RULES 步驟 5 枚舉）：含路徑分隔的檔名寫不出可逆的 tombstone → 跳過不寫，
+        # 那就同樣不可以扣基線。此處用 monkeypatch 逼出「plan 收了、寫入端跳過」的形狀。
+        ld = self._mkproj(self.local, "projA", ["s1"])
+        self._mkproj(self.hub, "projA", ["s1"])
+        self._mkmem(ld, {"weird.md": _mem("weird-fact")})
+        plan = self._plan(ignore={"weird.md"})
+        self.assertEqual(plan.projects[0].mem_ignored, ["weird.md"])
+        with mock.patch.object(bootstrap.tombstone, "is_tombstone_safe_name", return_value=False):
+            summary = bootstrap.apply_baseline(plan, self.hub, self.state_path)
+        self.assertEqual(summary["mem_tombstoned"], [])
+        self.assertIsNone(tombstone.find_memory_tombstone(self.hub / "projA", "weird.md"))
+        st = state_mod.load_or_none(self.state_path)
+        self.assertIn("weird.md", st.local_memory["projA"])   # 沒寫墓碑 → 留在基線 → 不會被當新檔復活
 
     def test_ignored_memory_suppressed_on_next_sync(self):
         # 端到端：ignored memory 的 tombstone 讓下次 sync classify 為 suppressed-deleted（不傳播）。
