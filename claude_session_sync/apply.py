@@ -479,7 +479,10 @@ def _apply_project_memory(
 
         def _commit(nm):
             try:
-                state_mod.commit_memory(project_key, nm, state_path, lock_timeout_s=lock_timeout_s)
+                # require_baseline：專案沒有 memory 基線時（沒 bootstrap 過、或 `sync_memory = false` 期間被清掉）
+                # 不從無到有建——否則一則 identical 就建出部分基線，之後的單邊檔繞過 bootstrap。
+                state_mod.commit_memory(project_key, nm, state_path, lock_timeout_s=lock_timeout_s,
+                                        require_baseline=True)
                 return None
             except Exception as e:  # noqa: BLE001 - 檔已安全寫入，state 提交失敗：降級回報、不假裝成功
                 return str(e)
@@ -741,6 +744,28 @@ def _apply_project_memory(
     return False
 
 
+def _drop_memory_baselines(state_path, report: "ApplyReport", lock_timeout_s: float) -> None:
+    """memory 同步關閉（`sync_memory = false`）時清掉 state 裡**全部** memory 基線。
+
+    不變量：**memory 基線只在 memory 同步開著時存在**，由會寫入的指令落實（本函式與 `bootstrap --yes`；唯讀指令不寫、
+    只警告）。否則「開著跑過 → 關掉 → 關閉期間在本機刪了某則 → 打開」會沿用關掉前的基線，把那次只想刪本機的刪除
+    判成 local-deleted、寫墓碑傳到別台。清掉之後、重跑 bootstrap 之前：單邊的 memory 一律 blocked-no-baseline
+    （fail-closed），兩側都有的只比對不寫，逐檔提交也不會把基線建回來（`state.commit_memory(require_baseline=True)`）。
+    沒有可清的就不寫 state。清除失敗不擋本次 session 寫入，但要 CLI 非零（`reconcile_failed`），促使重跑。"""
+    cur = state_mod.load_or_none(state_path)
+    if cur is None or (not cur.known_memory and not cur.local_memory):
+        return
+
+    def _clear(s: State) -> None:
+        s.known_memory.clear()
+        s.local_memory.clear()
+    try:
+        state_mod.update_under_lock(_clear, state_path, lock_timeout_s=lock_timeout_s)
+    except Exception as e:  # noqa: BLE001
+        report.reconcile_failed = True
+        report.warnings.append(f"memory 同步已關閉，但清除既有 memory 基線失敗（請重跑 sync）：{e}")
+
+
 def _assess_warnings(local_root: Path, hub_root: Path, state_path) -> list[str]:
     warns: list[str] = []
     targets = [("hub", hub_root), ("local", local_root), ("state", Path(state_path).parent)]
@@ -779,6 +804,12 @@ def apply_plan(
 
     report.warnings = _assess_warnings(local_root, hub_root, state_path)
     base_fp = anomaly.hub_fingerprint(hub_root)
+    # 只同步對話（config `sync_memory = false`）：memory **整段**不碰——不回報 memory 項、不呼叫
+    # `_apply_project_memory`（它在 memories 為空時仍會 reconcile local_memory 基線、重建 MEMORY.md 索引）。
+    # 要 config **與** plan 都說「開著」才處理 memory：任一邊關著就不碰（兩者不一致時偏向不寫）。
+    mem_on = config.sync_memory and not plan.memory_disabled
+    if not mem_on:
+        _drop_memory_baselines(state_path, report, lock_timeout_s)
 
     for pp in plan.projects:
         hub_dir = Path(pp.hub_dir) if pp.hub_dir else None
@@ -790,7 +821,7 @@ def apply_plan(
             for sp in pp.sessions:
                 report.outcomes.append(ApplyOutcome(sp.session_id, sp.action, "blocked-unsafe",
                                                     "專案夾是 symlink 或逃逸信任根 → 不自動處理（不讀/寫界外）"))
-            for mp in pp.memories:
+            for mp in (pp.memories if mem_on else []):
                 report.outcomes.append(ApplyOutcome(mp.name, mp.action, "blocked-unsafe",
                                                     "專案夾是 symlink 或逃逸信任根 → memory 不自動處理", kind="memory"))
             continue
@@ -808,7 +839,7 @@ def apply_plan(
                 else:
                     report.outcomes.append(ApplyOutcome(sp.session_id, sp.action, "reported", sp.reason,
                                                         project=project_key))
-            for mp in pp.memories:  # memory 同信任邊界：未 bootstrap/無綁定 → 不自動套用
+            for mp in (pp.memories if mem_on else []):  # memory 同信任邊界：未 bootstrap/無綁定 → 不自動套用
                 if mp.action in MEM_AUTO_ACTIONS:
                     report.outcomes.append(ApplyOutcome(
                         mp.name, mp.action, "blocked-uninitialized",
@@ -837,7 +868,7 @@ def apply_plan(
                 report.outcomes.append(ApplyOutcome(
                     sp0.session_id, sp0.action, "skipped-unreadable",
                     "local/hub 專案夾無法列舉（權限/陳舊掛載）→ 不自動處理（不可讀不得誤當空/漏 alias）"))
-            for mp0 in pp.memories:
+            for mp0 in (pp.memories if mem_on else []):
                 report.outcomes.append(ApplyOutcome(
                     mp0.name, mp0.action, "skipped-unreadable",
                     "local/hub 專案夾無法列舉（權限/陳舊掛載）→ memory 不自動處理", kind="memory"))
@@ -924,7 +955,7 @@ def apply_plan(
                         f"{project_key}: local-presence 追蹤更新失敗（檔已寫，但請重跑 sync 補基線）：{e}")
 
         # 專案末 memory apply（走獨立 per-project memory 鎖；對稱 session 但跨檔身分需整組原子化，P1d Block 3b-2）。
-        if _apply_project_memory(
+        if mem_on and _apply_project_memory(
             pp, report=report, hub_dir=hub_dir, local_dir=local_dir, project_key=project_key,
             state_path=state_path, hub_root=hub_root, base_fp=base_fp, machine=machine,
             lock_timeout_s=lock_timeout_s,

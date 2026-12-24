@@ -72,6 +72,7 @@ class SyncPlan:
     first_run: bool
     anomalies: list[Anomaly]
     projects: list[ProjectPlan]
+    memory_disabled: bool = False   # config `sync_memory = false`：memory 一律未規劃（apply 據此不碰 memory）
 
     @property
     def halt(self) -> bool:
@@ -350,18 +351,26 @@ def build_plan(
     *,
     identity_fn: Callable[[Path, list[Path]], tuple[str, Path | None]] | None = None,
     memory_only: bool = False,
+    skip_memory: bool = False,
 ) -> SyncPlan:
     """完整 dry-run 計畫。identity_fn 可注入（測試）；預設用 git 指紋，並優先採 state 的持久綁定（A17.4）。
 
     `memory_only=True`：**只算 memory 檔級計畫**，跳過每個 session 的 `plan_project_pair`（`sessions=[]`）。
     供 `nudge` hook 助手（DESIGN §7.5「只比對 memory、不做重活」）在 SessionEnd/Start 輕量檢查記憶分歧用——
     避免對每個 session JSONL 做完整分類（最重的一段）。**memory 計畫與 session 無關、結果不受影響**。
-    （身分解析仍需讀 session cwd 來配對 local↔hub 夾；完全免 session-parse 需夾名身分快路徑，留待需要時。）"""
+    （身分解析仍需讀 session cwd 來配對 local↔hub 夾；完全免 session-parse 需夾名身分快路徑，留待需要時。）
+
+    `skip_memory=True`（config `sync_memory = false`，只同步對話）：**完全不規劃 memory**——不讀任何 `memory/`、
+    `memories=[]`、不附 memory 的 note，並在 plan 標 `memory_disabled`（`apply_plan` 據此整段跳過 memory，含
+    local_memory 基線 reconcile 與 MEMORY.md 索引重建）。與 `memory_only` 互斥。"""
+    if memory_only and skip_memory:
+        raise ValueError("memory_only 與 skip_memory 互斥")
     local_root, hub_root = Path(local_root), Path(hub_root)
     resolve = _bindings_first(identity_fn or _git_identity, state)
     anomalies = anomaly.check(state, hub_root)
     if any(a.severity == "halt" for a in anomalies):
-        return SyncPlan(first_run=state is None, anomalies=anomalies, projects=[])
+        return SyncPlan(first_run=state is None, anomalies=anomalies, projects=[],
+                        memory_disabled=skip_memory)
 
     # **逃逸專案夾過濾**（e2e gate G-High）：symlink 或逃出 root 的 reparse 專案夾一律不讀/不寫、不跟隨——否則主
     # sync 會把逃逸 local 夾的界外 session copy 進 hub（洩漏）、或把 hub 逃逸夾當本專案寫穿到界外。root 內 junction
@@ -413,7 +422,8 @@ def build_plan(
         notes = [] if hub_dir else [_note_map.get(status, f"未對應到 hub 專案（{status}）；需 --map / bootstrap")]
         mem_scan_failed = False
         try:
-            mem_plans = _plan_memories(ld, hub_dir, state=state, cov=cov, tombs=tombs, corrupt=corrupt)
+            mem_plans = [] if skip_memory else _plan_memories(
+                ld, hub_dir, state=state, cov=cov, tombs=tombs, corrupt=corrupt)
         except memory.UnsafeMemoryDir:
             mem_plans, mem_scan_failed = [], True
             notes.append("memory/ 根是 symlink → 已跳過記憶同步（請改實體目錄）")
@@ -449,7 +459,8 @@ def build_plan(
         hub_notes = ["hub 有、local 無此專案"]
         mem_scan_failed = False
         try:
-            mem_plans = _plan_memories(None, hd, state=state, cov=cov, tombs=tombs, corrupt=corrupt)
+            mem_plans = [] if skip_memory else _plan_memories(
+                None, hd, state=state, cov=cov, tombs=tombs, corrupt=corrupt)
         except memory.UnsafeMemoryDir:
             mem_plans, mem_scan_failed = [], True
             hub_notes.append("memory/ 根是 symlink → 已跳過記憶同步")
@@ -469,7 +480,8 @@ def build_plan(
             )
         )
 
-    return SyncPlan(first_run=state is None, anomalies=anomalies, projects=projects)
+    return SyncPlan(first_run=state is None, anomalies=anomalies, projects=projects,
+                    memory_disabled=skip_memory)
 
 
 # 「工具永遠無法自動解決、可由使用者 A15 acknowledge」的 blocked action 集（單一真相源；acks.ACKABLE_ACTIONS
@@ -488,6 +500,8 @@ def format_plan(plan: SyncPlan, ack_view=None) -> str:
     lines: list[str] = []
     if plan.first_run:
         lines.append("⚠ 首次同步（無 state）：請先 `--bootstrap` 建基線；以下為唯讀預覽。")
+    if plan.memory_disabled:
+        lines.append("· memory 同步已關閉（config `sync_memory = false`）：只比對對話，memory 一律不讀、不寫。")
     for a in plan.anomalies:
         lines.append(f"[{a.severity.upper()}] {a.code}: {a.message}")
     if plan.halt:

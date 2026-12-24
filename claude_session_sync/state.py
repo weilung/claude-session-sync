@@ -170,10 +170,18 @@ def commit_memory(
     path: str | os.PathLike | None = None,
     *,
     lock_timeout_s: float = 5.0,
+    require_baseline: bool = False,
 ) -> State:
     """逐 memory 提交（加鎖 RMW、additive）：把檔名記入 known_memory[project_key]（hub 基線已知，P1d）。
-    對稱 `commit_session`；不動 binding/fingerprint（那些是 session/專案層級）。回提交後的 State。"""
+    對稱 `commit_session`；不動 binding/fingerprint（那些是 session/專案層級）。回提交後的 State。
+
+    `require_baseline`（apply 傳 True）：鎖內**最新** state 沒有此 pk 的 hub memory 基線 → **不建**，什麼都不記。
+    基線只由 bootstrap 建立：逐檔提交若能從無到有建出 `known_memory[pk]`，兩側都有的一則 identical 就會讓
+    `has_baseline` 翻真，之後本機單邊的 memory 不經 bootstrap 就被複製上 hub，hub 上消失的檔也會從 local
+    複製回去。同 `reconcile_local_memory_presence` 的同名參數。"""
     def _mutate(st: State) -> None:
+        if require_baseline and project_key not in st.known_memory:
+            return  # 本機沒有此專案的 memory 基線 → 不從無到有建（要建只能重跑 bootstrap）
         st.known_memory.setdefault(project_key, set()).add(name)
 
     return update_under_lock(_mutate, path, lock_timeout_s=lock_timeout_s)

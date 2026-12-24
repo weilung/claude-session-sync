@@ -111,6 +111,8 @@ class ProjectBaseline:
 class BootstrapPlan:
     projects: list[ProjectBaseline]
     anomalies: list[Anomaly]
+    # config `sync_memory = false`（只同步對話）：不掃 memory、不建/清掉 memory 基線、不寫 memory 墓碑。
+    memory_disabled: bool = False
 
     @property
     def halt(self) -> bool:
@@ -159,10 +161,13 @@ def _split_mem_ignore(names: set[str], *, hub_only: set[str],
 def scan_baseline(
     local_root, hub_root, state: State | None, *,
     identity_fn=None, mappings: dict[str, str] | None = None, ignore: set[str] | None = None,
+    skip_memory: bool = False,
 ) -> BootstrapPlan:
     """唯讀算出每個專案的 baseline diff（不寫任何檔）。供顯示 + 確認。
 
     mappings：{local 夾名 → hub 夾名} 明示對應（覆寫 git 指紋解析，供空 hub 首推 / 指紋判不出時）。
+    skip_memory：只同步對話——**不讀任何 `memory/`**（memory 集合一律空、`--ignore` 的 memory 檔名不生效），
+    plan 標 `memory_disabled`，落地時清掉 state 裡**全部** memory 基線（見 `apply_baseline`）。
     """
     local_root, hub_root = Path(local_root), Path(hub_root)
     mappings = mappings or {}
@@ -223,8 +228,11 @@ def scan_baseline(
         hub_only = sorted(hub_s - local_s)
         single = set(local_only) | set(hub_only)
         # memory 基線（檔名 diff，對稱 session；mem_unsafe → 任一側 memory/ 根是 symlink，不建記憶基線）。
-        local_m, lmu = _mem_names(ld)
-        hub_m, hmu = _mem_names(hub_dir if (status == "mapped" and hub_dir) else None)
+        if skip_memory:
+            local_m, lmu, hub_m, hmu = set(), False, set(), False
+        else:
+            local_m, lmu = _mem_names(ld)
+            hub_m, hmu = _mem_names(hub_dir if (status == "mapped" and hub_dir) else None)
         mem_both = sorted(local_m & hub_m)
         mem_local_only = sorted(local_m - hub_m)
         mem_hub_only = sorted(hub_m - local_m)
@@ -288,7 +296,7 @@ def scan_baseline(
                 status="skipped-unreadable"))
             continue
         hub_s = _stems(hub_dir)
-        hub_m, hmu = _mem_names(hub_dir)
+        hub_m, hmu = (set(), False) if skip_memory else _mem_names(hub_dir)
         mem_ig_ok, mem_ig_blocked = _split_mem_ignore(
             hub_m & ignore, hub_only=hub_m, local_dir=None, hub_dir=hub_dir)
         projects.append(ProjectBaseline(
@@ -311,7 +319,7 @@ def scan_baseline(
             p.status = "skipped-dup-key"
         elif p.cwd is not None and p.cwd in cwd_dups:
             p.status = "skipped-dup-cwd"
-    return BootstrapPlan(projects=projects, anomalies=anomalies)
+    return BootstrapPlan(projects=projects, anomalies=anomalies, memory_disabled=skip_memory)
 
 
 def format_baseline(plan: BootstrapPlan) -> str:
@@ -322,6 +330,9 @@ def format_baseline(plan: BootstrapPlan) -> str:
         lines.append("→ halt 級異常，bootstrap 中止。")
         return "\n".join(lines)
     lines.append("bootstrap baseline 預覽（**不複製、不刪**；確認後現存單邊檔將於下次 sync 視為可匯入）：")
+    if plan.memory_disabled:
+        lines.append("· memory 同步已關閉（config `sync_memory = false`）：只建對話基線；memory 不讀、不建基線，"
+                     "落地時清掉同步紀錄裡全部的 memory 基線（之後要打開 memory 同步須重跑 bootstrap）。")
     _skip_hints = {
         # 修正舊誤導訊息：multi-cwd 的 skip 原本也印「需 --map」，但當時 --map 根本救不了（2026-07-13 實機中招）。
         # 兩個狀態字串是同一情境的兩條路：gate 擋下 mapped 者 = skipped-multi-cwd；git 身分解析自己判的
@@ -349,7 +360,9 @@ def format_baseline(plan: BootstrapPlan) -> str:
             lines.append(f"  ⚠ 將被視為可匯入（複製到對側）：{', '.join(s[:8] for s in p.importable)}")
         if p.ignored:
             lines.append(f"  · 已忽略（寫 suppress tombstone、不傳播）：{', '.join(s[:8] for s in p.ignored)}")
-        if p.mem_unsafe:
+        if plan.memory_disabled:
+            pass   # 不掃 memory → 沒有 memory 行可列（開頭已說明）
+        elif p.mem_unsafe:
             lines.append("  · ⚠ memory/ 根是 symlink → 跳過記憶基線（請改為實體目錄後重跑）")
         else:
             lines.append(f"  記憶：兩側 {len(p.mem_both)}；local-only {len(p.mem_local_only)}；"
@@ -379,7 +392,8 @@ def _revalidate(plan: BootstrapPlan) -> None:
                 f"專案 {p.project_key} 自確認後內容已變（有檔新增/移除）——請重跑 bootstrap 再確認。"
             )
         # memory drift（mem_unsafe 的專案不建記憶基線 → 不比；重掃變 unsafe 由下方集合不符觸發 abort）。
-        if not p.mem_unsafe:
+        # memory 同步關閉時預覽根本沒掃 memory（集合恆空）→ 不比，否則只要 local 有 memory 就誤判「已變」而中止。
+        if not p.mem_unsafe and not plan.memory_disabled:
             cur_lm, lmu = _mem_names(Path(p.local_dir)) if p.local_dir else (set(), False)
             cur_hm, hmu = _mem_names(Path(p.hub_dir)) if p.hub_dir else (set(), False)
             if (lmu or hmu or cur_lm != set(p.mem_both) | set(p.mem_local_only)
@@ -483,7 +497,7 @@ def apply_baseline(
         # ignored memory → suppress tombstone（base=正規化 content_hash、identity=frontmatter name，對稱
         # Block 2b 契約）。走 **per-project memory 鎖**（hub 側 `.tombstones/memory`），與未來 memory apply 的
         # gate 互斥（同 session：tombstone 寫須在 apply 取鎖前後互斥，免復活已抑制 memory）。mem_unsafe 不寫。
-        mem_ig = [n for n in p.mem_ignored if not p.mem_unsafe]
+        mem_ig = [n for n in p.mem_ignored if not p.mem_unsafe and not plan.memory_disabled]
         if mem_ig:
             hub_mdir = memory.memory_dir(hub_dir)
             local_mdir = memory.memory_dir(local_dir) if local_dir else None
@@ -537,6 +551,11 @@ def apply_baseline(
 
     def _mutate(s: State) -> None:
         s.hub_fingerprint = fp
+        if plan.memory_disabled:
+            # 只同步對話：清掉**全部** memory 基線（不只這次 bless 的專案）——不變量「memory 基線只在 memory 同步
+            # 開著時存在」，與 `apply._drop_memory_baselines` 同一條（預覽是唯讀、不清）。之後打開須先重跑 bootstrap。
+            s.known_memory.clear()
+            s.local_memory.clear()
         for p in plan.mapped:
             ig = ignore_by_pk.get(p.project_key, set())
             # known = 確認當下 hub 現況（both ∪ hub_only）- ignored（local-only 待 sync 複製後才記為已知）
@@ -547,7 +566,9 @@ def apply_baseline(
             # memory 基線（對稱 session；A17.1）。**mem_unsafe 不建**——否則把 symlink 指向的空/錯夾當「memory
             # 全空」基線，下次 sync 會把對側 memory 當「本機已刪」而寫抑制 tombstone。不建 → 該專案 memory 維持
             # blocked-no-baseline（fail-closed），待改實體目錄重 bootstrap。**空集 ≠ 缺欄位**（後者才是 migration）。
-            if not p.mem_unsafe:
+            if plan.memory_disabled:
+                pass   # 不建 memory 基線（全部已在上面清掉）
+            elif not p.mem_unsafe:
                 # 扣的是**實際寫出墓碑**的那些，不是預覽名單（見 `mem_suppressed_by_pk` 說明）。
                 mig = mem_suppressed_by_pk.get(p.project_key or "", set())
                 s.known_memory[p.project_key] = (set(p.mem_both) | set(p.mem_hub_only)) - mig

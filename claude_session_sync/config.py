@@ -4,6 +4,7 @@ config.toml（DESIGN §8.4）：
     own_hub = '/media/will/HomeDrive/HomeJSONL'
     force_unsafe_lock = false          # 決定 #8：不可靠 FS 預設 best-effort+偵測升級 abort；
                                        # 設 true 等於明確 --force-unsafe-lock 永久版
+    sync_memory = false                # 只同步對話：sync/status/bootstrap/nudge 完全不碰 memory（預設 true）
     [remotes]
     office = '/media/will/HomeDrive/OfficeJSONL'
 
@@ -40,6 +41,9 @@ class Config:
     own_hub: str | None = None
     remotes: dict[str, str] = field(default_factory=dict)
     force_unsafe_lock: bool = False
+    # false＝只同步對話。memory 一律不讀、不寫（不複製、不寫刪除紀錄、不重建索引）；`bootstrap --yes` 與
+    # `sync --apply` 清掉 state 裡全部 memory 基線，唯讀指令不清、只警告。之後要打開：先重跑 bootstrap（DESIGN §8.4）。
+    sync_memory: bool = True
     path: str | None = None  # 載入來源（save 預設寫回這裡）
 
 
@@ -78,6 +82,8 @@ def to_toml(c: Config) -> str:
     if c.own_hub is not None:
         lines.append(f"own_hub = {_toml_str(c.own_hub)}")
     lines.append(f"force_unsafe_lock = {'true' if c.force_unsafe_lock else 'false'}")
+    if not c.sync_memory:   # 預設 true 不寫出：既有設定檔經 save（如 remote add）後保持原樣
+        lines.append("sync_memory = false")
     if c.remotes:
         lines.append("")
         lines.append("[remotes]")
@@ -105,6 +111,10 @@ def load(path: str | os.PathLike | None = None) -> Config:
     if not isinstance(ful, bool):  # 注意：TOML 的 "false"(字串) 不是 bool → 擋下，不靜默變 True
         raise ConfigError('force_unsafe_lock 必須是布林 true/false（不可加引號）')
 
+    sm = data.get("sync_memory", True)
+    if not isinstance(sm, bool):  # 同 force_unsafe_lock：字串 "false" 不可靜默當成 True
+        raise ConfigError('sync_memory 必須是布林 true/false（不可加引號）')
+
     remotes_raw = data.get("remotes", {})
     if not isinstance(remotes_raw, dict):
         raise ConfigError("remotes 必須是表(table)")
@@ -114,7 +124,7 @@ def load(path: str | os.PathLike | None = None) -> Config:
             raise ConfigError(f"remote '{k}' 的值必須是字串路徑")
         remotes[str(k)] = v
 
-    return Config(own_hub=own_hub, remotes=remotes, force_unsafe_lock=ful, path=str(p))
+    return Config(own_hub=own_hub, remotes=remotes, force_unsafe_lock=ful, sync_memory=sm, path=str(p))
 
 
 def save(c: Config, path: str | os.PathLike | None = None) -> str:

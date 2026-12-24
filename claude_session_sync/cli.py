@@ -97,15 +97,36 @@ def _stdin_decider(ctx: resolve_mod.ResolveContext) -> resolve_mod.Decision:
     return resolve_mod.Decision(resolve_mod.Choice.SKIP)
 
 
+def _stale_memory_baseline_warning(state) -> str | None:
+    """memory 同步關閉、state 卻還留著 memory 基線時，唯讀指令（`status`、`sync` 預覽、`bootstrap` 預覽）要印的警告。
+
+    唯讀指令照舊什麼都不寫（刻意不在這裡清基線）——清 memory 基線只在 `sync --apply` 與 `bootstrap --yes`。在那之前
+    就把 memory 同步打開、又沒先重跑 bootstrap，舊基線會被拿來判關閉期間的變化：關閉期間在這台刪掉的 memory 會被判成
+    local-deleted、寫墓碑傳到別台。計的是專案數；空集也算基線（空集 ≠ 缺欄位）。"""
+    if state is None:
+        return None
+    n = len(set(state.known_memory) | set(state.local_memory))
+    if not n:
+        return None
+    return (f"⚠ memory 同步已關閉，但同步紀錄裡還留著關閉前的 memory 基線（{n} 個專案）。這些基線要等 "
+            "`sync --apply` 或 `bootstrap --yes` 才會清掉；在那之前打開 memory 同步、又沒先重跑 `bootstrap`，"
+            "關閉期間在這台刪掉的 memory 會被當成刪除傳到別台。打開之後請先重跑 `bootstrap`。")
+
+
 def _cmd_status_or_sync(args) -> int:
     ctx, err = _resolve_context(args)
     if err:
         print(err, file=sys.stderr)
         return 1
     assert ctx is not None
-    plan = scan.build_plan(ctx.local_root, ctx.hub, ctx.state)
+    skip_memory = not ctx.config.sync_memory   # 只同步對話（config `sync_memory = false`）
+    plan = scan.build_plan(ctx.local_root, ctx.hub, ctx.state, skip_memory=skip_memory)
     ack_view = acks_mod.compute_ack_view(plan)   # A15：純呈現層過濾（隱藏已 ack 的 damaged/collision）
     print(scan.format_plan(plan, ack_view))
+    # 唯讀（status／sync 預覽）看到關閉前的 memory 基線 → 只警告、不清（`sync --apply` 會清）。
+    stale = _stale_memory_baseline_warning(ctx.state) if skip_memory and not getattr(args, "apply", False) else None
+    if stale:
+        print(stale, file=sys.stderr)
     if ack_view.corrupt_projects:
         print(f"⚠ acks.json 損壞（已忽略、全部照常回報）：{', '.join(sorted(ack_view.corrupt_projects))}",
               file=sys.stderr)
@@ -121,7 +142,8 @@ def _cmd_status_or_sync(args) -> int:
         # g5 High：apply 報告用 **apply 後 fresh** ack_view（重讀磁碟重算），**不**沿用 dry-run(T0) 的 stale 視圖——
         # apply_plan 在 T2 重讀/重分類，若某 blocked 檔在 plan→apply 間變成新 blocked 情況，apply 已報告它、卻可能被
         # 舊 ack 遮蓋。acked 項為 blocked、apply 不寫其檔 → apply 後（T3）以現況重算指紋判定精確、不誤藏變化。
-        report_ack_view = acks_mod.compute_ack_view(scan.build_plan(ctx.local_root, ctx.hub, ctx.state))
+        report_ack_view = acks_mod.compute_ack_view(
+            scan.build_plan(ctx.local_root, ctx.hub, ctx.state, skip_memory=skip_memory))
         print(apply_mod.format_report(report, report_ack_view))
         if report.halted:
             return 2
@@ -169,13 +191,23 @@ def _cmd_bootstrap(args) -> int:
         print(merr, file=sys.stderr)
         return 1
     ignore = set(args.ignore or [])
+    skip_memory = not ctx.config.sync_memory   # 只同步對話（config `sync_memory = false`）
+    if skip_memory:
+        mem_like = sorted(i for i in ignore if i.lower().endswith(".md"))
+        if mem_like:
+            print(f"⚠ memory 同步已關閉：--ignore 的 memory 檔名不會生效（memory 本來就不同步）：{', '.join(mem_like)}",
+                  file=sys.stderr)
     plan = bootstrap_mod.scan_baseline(
-        ctx.local_root, ctx.hub, ctx.state, mappings=mappings, ignore=ignore
+        ctx.local_root, ctx.hub, ctx.state, mappings=mappings, ignore=ignore, skip_memory=skip_memory
     )
     print(bootstrap_mod.format_baseline(plan))
     if plan.halt:
         return 2
     if not args.yes:
+        # 預覽是唯讀：看到關閉前的 memory 基線只警告（`--yes` 落地時會清）。
+        stale = _stale_memory_baseline_warning(ctx.state) if skip_memory else None
+        if stale:
+            print(stale, file=sys.stderr)
         print("\n（預覽）確認以上單邊檔可匯入後，加 --yes 落地基線（不複製/不刪 session）。")
         return 0
     if not plan.mapped:
@@ -931,6 +963,8 @@ def _nudge_summary(plan: scan.SyncPlan) -> str | None:
 def _compute_nudge(args) -> str | None:
     """唯讀算出 nudge 訊息。**掛載點不在/未設定/halt → None（不 nudge）**。任何例外由 `_cmd_nudge` 靜默吞。"""
     cfg = config_mod.load()                          # 壞 config → ConfigError → 上層靜默
+    if not cfg.sync_memory:                          # 只同步對話 → 沒有 memory 可提醒，靜默
+        return None
     hub = args.hub or cfg.own_hub
     if not hub or not Path(hub).is_dir():            # 未設定 own_hub、或掛載點不在（G5 載體可有可無）→ 不 nudge
         return None

@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- `sync_memory = false` in `config.toml` syncs conversations only. `sync`, `status`,
+  `bootstrap` and the `nudge` hook then leave memory completely alone — nothing under `memory/`
+  is read, copied, tombstoned or re-indexed — while sessions sync as usual. While it is off,
+  `sync --apply` and `bootstrap --yes` drop every memory baseline in the state file; `status` and
+  the previews stay read-only and warn when old memory baselines are still there. To turn memory
+  sync back on, run `bootstrap` first. Once the baselines have been dropped, a note that exists on
+  one side only reports `blocked-no-baseline` until that `bootstrap`, and a note on both sides is
+  compared but never written. If the off period never reached `sync --apply` or `bootstrap --yes`,
+  the old baselines still apply, so a note deleted on this machine while sync was off would be
+  pushed out as a deletion. `memory-merge` is an explicit command and is unaffected.
 - `doctor --fix-memory-identity` repairs a memory tombstone that has no identity — the
   situation that stops a whole project's memory from syncing. Plain `doctor` now names the
   condition instead of leaving you to infer it from a wall of `blocked-tombstone-no-identity`.
@@ -25,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   machine restores with `bootstrap --map` followed by `sync --apply`.
 
 ### Fixed
+- **A note that is identical on both sides no longer creates a memory baseline by itself.** When
+  this machine has no memory baseline for a project — it was never bootstrapped here, its
+  `memory/` folder was a symlink at bootstrap, or the state file predates memory baselines — such
+  a note used to give the project a partial baseline, after which the next `sync --apply` copied
+  this machine's one-sided notes to the hub, or copied back a note that had disappeared from the
+  hub, without a `bootstrap`. Baselines now come only from `bootstrap`: the note is still
+  reported `identical`, and one-sided notes stay `blocked-no-baseline` until you run it.
 - **A note could be handed the identity of a different note, which then held that other note
   back.** A note's identity is its frontmatter `name:`. Three ways of writing a header made the
   parser report a name the note does not have. A comment after a typed value: `name: 123 # note`
